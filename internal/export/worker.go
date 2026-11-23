@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/riverqueue/river"
 
@@ -25,12 +26,13 @@ type ExportArgs struct {
 func (ExportArgs) Kind() string { return "export_run" }
 
 func (ExportArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{
-		Queue: "exports",
-		// Reconcile enqueues and API re-runs must not stack
-		// duplicates of the same export's job.
-		UniqueOpts: river.UniqueOpts{ByArgs: true},
-	}
+	// No unique opts by design: a finished pass must not dedupe the
+	// next reconcile into silence, and River's unique key covers
+	// completed jobs regardless of ByState (the state list can only
+	// be widened). Duplicates are harmless instead: the queue runs
+	// one worker at a time and Work is idempotent (done rows and
+	// existing outputs are skipped).
+	return river.InsertOpts{Queue: "exports"}
 }
 
 // Compile-time interface assertion, per project convention. Embedding
@@ -41,6 +43,12 @@ type Worker struct {
 	store  *Store
 	stream *stream.Service
 	enc    transcode.Encoder
+	// idleTTL, when positive, deletes exports with no downloads for
+	// this long after each successful pass (the opt-in safety valve
+	// for abandoned exports; 0 disables it entirely).
+	idleTTL time.Duration
+	// now is injectable for tests.
+	now func() time.Time
 }
 
 var _ river.Worker[ExportArgs] = (*Worker)(nil)
@@ -48,8 +56,8 @@ var _ river.Worker[ExportArgs] = (*Worker)(nil)
 // NewWorker builds the export worker. The encoder is the shared
 // instance from main: on-demand transcode and exports serialize on the
 // same global ffmpeg concurrency.
-func NewWorker(db *sql.DB, store *Store, enc transcode.Encoder) *Worker {
-	return &Worker{db: db, store: store, stream: stream.NewService(db), enc: enc}
+func NewWorker(db *sql.DB, store *Store, enc transcode.Encoder, idleTTL time.Duration) *Worker {
+	return &Worker{db: db, store: store, stream: stream.NewService(db), enc: enc, idleTTL: idleTTL, now: time.Now}
 }
 
 // Work runs the export pass. Errors return to River for retry with
@@ -114,6 +122,17 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[ExportArgs]) error {
 		`UPDATE offline_export SET status = 'ready', error = '', updated_at = now() WHERE id = $1`,
 		job.Args.ExportID); err != nil {
 		return fmt.Errorf("export %d: mark ready: %w", job.Args.ExportID, err)
+	}
+	// The opt-in idle sweep runs BEFORE the store sweep: deleted
+	// exports cascade their manifest rows, and the store sweep then
+	// removes the outputs they orphaned.
+	if w.idleTTL > 0 {
+		cutoff := w.now().Add(-w.idleTTL)
+		if _, err := w.db.ExecContext(ctx, `
+			DELETE FROM offline_export
+			WHERE coalesce(last_download_at, created_at) < $1`, cutoff); err != nil {
+			log.Printf("export %d: idle sweep: %v", job.Args.ExportID, err)
+		}
 	}
 	if err := w.store.Sweep(ctx, w.db); err != nil {
 		log.Printf("export %d: sweep: %v", job.Args.ExportID, err)

@@ -58,6 +58,9 @@ type Config struct {
 	// (IHY_EXPORT_DIR, default "./data/exports"). Exports are
 	// user-managed durable data, never evicted by the server.
 	ExportDir string
+	// ExportIdleTTL, when positive, deletes exports untouched for
+	// this long (IHY_EXPORT_IDLE_TTL; unset or 0 disables the sweep).
+	ExportIdleTTL time.Duration
 	// FFmpegPath is the ffmpeg binary used for transcoding
 	// (IHY_FFMPEG_PATH, default "ffmpeg" from PATH). The server
 	// refuses to start when the binary is missing or broken.
@@ -160,6 +163,14 @@ func FromEnv() (Config, error) {
 	c.ArtworkDir = envDefault("IHY_ARTWORK_DIR", "./data/artwork")
 	c.TranscodeDir = envDefault("IHY_TRANSCODE_DIR", "./data/transcode")
 	c.ExportDir = envDefault("IHY_EXPORT_DIR", "./data/exports")
+	c.ExportIdleTTL = 0
+	if v := os.Getenv("IHY_EXPORT_IDLE_TTL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return c, fmt.Errorf("IHY_EXPORT_IDLE_TTL must be a positive duration, got %q", v)
+		}
+		c.ExportIdleTTL = d
+	}
 	c.FFmpegPath = envDefault("IHY_FFMPEG_PATH", "ffmpeg")
 	c.TranscodeMaxBytes = 0
 	if v := os.Getenv("IHY_TRANSCODE_MAX_BYTES"); v != "" {

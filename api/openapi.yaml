@@ -291,6 +291,198 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /offline-exports:
+    get:
+      operationId: listOfflineExports
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: The authenticated user's exports.
+      responses:
+        '200':
+          description: Exports with derived progress counts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/OfflineExport' }
+    post:
+      operationId: createOfflineExport
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfflineExportInput' }
+      responses:
+        '201':
+          description: Created; the export job is enqueued transactionally with the row.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfflineExport' }
+        '400':
+          description: Invalid scope or missing scope target.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown profile or unknown scope target.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /offline-exports/{id}:
+    get:
+      operationId: getOfflineExport
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The export with progress counts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfflineExport' }
+        '403':
+          description: Not the owner (admins may read their own only; exports are per-user).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown export.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    patch:
+      operationId: updateOfflineExport
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        Owner-only. Present fields are updated; the export job is
+        re-enqueued so the manifest reconciles with the new scope or
+        profile.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfflineExportInput' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfflineExport' }
+        '403':
+          description: Not the owner.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown export, profile, or scope target.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      operationId: deleteOfflineExport
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        Owner-only; admins may delete any export. Store outputs no other
+        export references are swept.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        '403':
+          description: Not the owner and not an admin.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown export.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /offline-exports/{id}/manifest:
+    get:
+      operationId: getOfflineExportManifest
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        Owner-only. Delta-sync manifest: one entry per transcoded file,
+        with the source mtime and output hash. The ETag changes when the
+        manifest does.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The manifest entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ManifestEntry' }
+        '403':
+          description: Not the owner.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown export.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /offline-exports/{id}/files/{fileId}:
+    get:
+      operationId: downloadOfflineExportFile
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        Owner-only. The transcoded output of one file in the export,
+        Range-served; updates the export's last_download_at. Only files
+        the manifest lists are served.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: fileId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The transcoded bytes.
+          content:
+            application/octet-stream: {}
+        '403':
+          description: Not the owner.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Unknown export, file not in the manifest, or output missing.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /transcode-profiles:
     get:
       operationId: listTranscodeProfiles
@@ -487,6 +679,51 @@ components:
         mbid: { type: string, format: uuid }
         name: { type: string, description: Display name }
         canonical_name: { type: string }
+    ManifestEntry:
+      type: object
+      required: [file_id, source_mtime, size_bytes, sha256]
+      properties:
+        file_id: { type: integer, format: int64 }
+        recording_mbid: { type: string, format: uuid }
+        release_mbid: { type: string, format: uuid }
+        source_mtime: { type: string, format: date-time }
+        size_bytes: { type: integer, format: int64 }
+        sha256: { type: string }
+        duration_ms: { type: integer }
+    OfflineExport:
+      type: object
+      required: [id, user_id, scope_type, profile_name, status, done_files, total_files]
+      properties:
+        id: { type: integer, format: int64 }
+        user_id: { type: integer, format: int64 }
+        name: { type: string }
+        scope_type:
+          type: string
+          description: all | artist | release_group | release
+        scope_mbid: { type: string, format: uuid }
+        profile_name: { type: string }
+        status:
+          type: string
+          description: pending | running | ready | error
+        error: { type: string }
+        done_files: { type: integer }
+        total_files: { type: integer }
+        last_download_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    OfflineExportInput:
+      type: object
+      required: [scope_type, profile_name]
+      properties:
+        name: { type: string }
+        scope_type:
+          type: string
+          description: all | artist | release_group | release
+        scope_mbid:
+          type: string
+          format: uuid
+          description: Required for every scope type except all.
+        profile_name: { type: string }
     TranscodeProfile:
       type: object
       required: [id, name, container, codec, bitrate_kbps]

@@ -210,6 +210,17 @@ type Error struct {
 	Error string `json:"error"`
 }
 
+// ManifestEntry defines model for ManifestEntry.
+type ManifestEntry struct {
+	DurationMs    *int                `json:"duration_ms,omitempty"`
+	FileId        int64               `json:"file_id"`
+	RecordingMbid *openapi_types.UUID `json:"recording_mbid,omitempty"`
+	ReleaseMbid   *openapi_types.UUID `json:"release_mbid,omitempty"`
+	Sha256        string              `json:"sha256"`
+	SizeBytes     int64               `json:"size_bytes"`
+	SourceMtime   time.Time           `json:"source_mtime"`
+}
+
 // NamedRef defines model for NamedRef.
 type NamedRef struct {
 	CanonicalName *string            `json:"canonical_name,omitempty"`
@@ -217,6 +228,39 @@ type NamedRef struct {
 
 	// Name Display name
 	Name string `json:"name"`
+}
+
+// OfflineExport defines model for OfflineExport.
+type OfflineExport struct {
+	CreatedAt      *time.Time          `json:"created_at,omitempty"`
+	DoneFiles      int                 `json:"done_files"`
+	Error          *string             `json:"error,omitempty"`
+	Id             int64               `json:"id"`
+	LastDownloadAt *time.Time          `json:"last_download_at,omitempty"`
+	Name           *string             `json:"name,omitempty"`
+	ProfileName    string              `json:"profile_name"`
+	ScopeMbid      *openapi_types.UUID `json:"scope_mbid,omitempty"`
+
+	// ScopeType all | artist | release_group | release
+	ScopeType string `json:"scope_type"`
+
+	// Status pending | running | ready | error
+	Status     string     `json:"status"`
+	TotalFiles int        `json:"total_files"`
+	UpdatedAt  *time.Time `json:"updated_at,omitempty"`
+	UserId     int64      `json:"user_id"`
+}
+
+// OfflineExportInput defines model for OfflineExportInput.
+type OfflineExportInput struct {
+	Name        *string `json:"name,omitempty"`
+	ProfileName string  `json:"profile_name"`
+
+	// ScopeMbid Required for every scope type except all.
+	ScopeMbid *openapi_types.UUID `json:"scope_mbid,omitempty"`
+
+	// ScopeType all | artist | release_group | release
+	ScopeType string `json:"scope_type"`
 }
 
 // RecordingDetail defines model for RecordingDetail.
@@ -358,6 +402,12 @@ type CreateTokenJSONRequestBody = TokenRequest
 // PutDisplayPrefsJSONRequestBody defines body for PutDisplayPrefs for application/json ContentType.
 type PutDisplayPrefsJSONRequestBody = PutDisplayPrefsJSONBody
 
+// CreateOfflineExportJSONRequestBody defines body for CreateOfflineExport for application/json ContentType.
+type CreateOfflineExportJSONRequestBody = OfflineExportInput
+
+// UpdateOfflineExportJSONRequestBody defines body for UpdateOfflineExport for application/json ContentType.
+type UpdateOfflineExportJSONRequestBody = OfflineExportInput
+
 // CreateTranscodeProfileJSONRequestBody defines body for CreateTranscodeProfile for application/json ContentType.
 type CreateTranscodeProfileJSONRequestBody = TranscodeProfileInput
 
@@ -390,6 +440,27 @@ type ServerInterface interface {
 
 	// (PUT /me/display-prefs)
 	PutDisplayPrefs(w http.ResponseWriter, r *http.Request)
+
+	// (GET /offline-exports)
+	ListOfflineExports(w http.ResponseWriter, r *http.Request)
+
+	// (POST /offline-exports)
+	CreateOfflineExport(w http.ResponseWriter, r *http.Request)
+
+	// (DELETE /offline-exports/{id})
+	DeleteOfflineExport(w http.ResponseWriter, r *http.Request, id int64)
+
+	// (GET /offline-exports/{id})
+	GetOfflineExport(w http.ResponseWriter, r *http.Request, id int64)
+
+	// (PATCH /offline-exports/{id})
+	UpdateOfflineExport(w http.ResponseWriter, r *http.Request, id int64)
+
+	// (GET /offline-exports/{id}/files/{fileId})
+	DownloadOfflineExportFile(w http.ResponseWriter, r *http.Request, id int64, fileId int64)
+
+	// (GET /offline-exports/{id}/manifest)
+	GetOfflineExportManifest(w http.ResponseWriter, r *http.Request, id int64)
 
 	// (GET /recordings/{mbid})
 	GetRecording(w http.ResponseWriter, r *http.Request, mbid openapi_types.UUID)
@@ -555,6 +626,173 @@ func (siw *ServerInterfaceWrapper) PutDisplayPrefs(w http.ResponseWriter, r *htt
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PutDisplayPrefs(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListOfflineExports operation middleware
+func (siw *ServerInterfaceWrapper) ListOfflineExports(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListOfflineExports(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateOfflineExport operation middleware
+func (siw *ServerInterfaceWrapper) CreateOfflineExport(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateOfflineExport(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteOfflineExport operation middleware
+func (siw *ServerInterfaceWrapper) DeleteOfflineExport(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteOfflineExport(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetOfflineExport operation middleware
+func (siw *ServerInterfaceWrapper) GetOfflineExport(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOfflineExport(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// UpdateOfflineExport operation middleware
+func (siw *ServerInterfaceWrapper) UpdateOfflineExport(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdateOfflineExport(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DownloadOfflineExportFile operation middleware
+func (siw *ServerInterfaceWrapper) DownloadOfflineExportFile(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "fileId" -------------
+	var fileId int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "fileId", r.PathValue("fileId"), &fileId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "fileId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DownloadOfflineExportFile(w, r, id, fileId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetOfflineExportManifest operation middleware
+func (siw *ServerInterfaceWrapper) GetOfflineExportManifest(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "int64", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetOfflineExportManifest(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -959,6 +1197,13 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/recordings/{mbid}", wrapper.GetRecording)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/stream/files/{id}", wrapper.StreamFile)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/stream/files/{id}/transcode", wrapper.TranscodeFile)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/offline-exports", wrapper.ListOfflineExports)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/offline-exports", wrapper.CreateOfflineExport)
+	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/offline-exports/{id}", wrapper.DeleteOfflineExport)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/offline-exports/{id}", wrapper.GetOfflineExport)
+	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/offline-exports/{id}", wrapper.UpdateOfflineExport)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/offline-exports/{id}/manifest", wrapper.GetOfflineExportManifest)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/offline-exports/{id}/files/{fileId}", wrapper.DownloadOfflineExportFile)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/transcode-profiles", wrapper.ListTranscodeProfiles)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/transcode-profiles", wrapper.CreateTranscodeProfile)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/transcode-profiles/{id}", wrapper.DeleteTranscodeProfile)
@@ -972,57 +1217,71 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
+	"fhs3v6nft/O7nvX20+3/DwA=",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

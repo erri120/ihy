@@ -77,7 +77,7 @@ func main() {
 	}
 
 	workers := river.NewWorkers()
-	river.AddWorker(workers, export.NewWorker(conn, exportStore, enc))
+	river.AddWorker(workers, export.NewWorker(conn, exportStore, enc, cfg.ExportIdleTTL))
 	runner, err := jobs.NewRunner(context.Background(), pool, workers)
 	if err != nil {
 		log.Fatalf("job runner: %v", err)
@@ -87,6 +87,7 @@ func main() {
 		log.Fatalf("start job runner: %v", err)
 	}
 	log.Printf("job runner: started (queue: exports)")
+	exportSvc := export.NewService(conn, pool, runner, exportStore)
 	// Bootstrap the single admin account (first boot only).
 	created, err := auth.EnsureAdminUser(context.Background(), conn, "admin", cfg.AdminPassword)
 	switch {
@@ -134,6 +135,15 @@ func main() {
 				musicbrainz.UserAgent("0.0.1", musicbrainz.DefaultContactURL),
 				musicbrainz.NewCachingTransport(conn, rt))
 			res := resolver.New(conn, fetcher)
+			// Reconcile hook: after every resolve pass, active exports get a
+			// reconcile job so manifests live with the library.
+			res.PostResolve = func() {
+				rctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				if err := export.EnqueueAll(rctx, runner.River, conn); err != nil {
+					log.Printf("reconcile exports: %v", err)
+				}
+			}
 			if _, err := res.Resolve(context.Background()); err != nil {
 				log.Printf("resolver: %v", err)
 			}
@@ -160,6 +170,7 @@ func main() {
 		TranscodeMaxBytes: cfg.TranscodeMaxBytes,
 		SpeculativeTTL:    cfg.TranscodeSpeculativeTTL,
 		Encoder:           enc,
+		Export:            exportSvc,
 	})
 	if err != nil {
 		log.Fatalf("api server: %v", err)

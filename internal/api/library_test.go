@@ -14,27 +14,32 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 	"go.senan.xyz/taglib"
 
 	"ihy/internal/api/gen"
 	"ihy/internal/auth"
 	"ihy/internal/db"
 	"ihy/internal/dbtest"
+	"ihy/internal/export"
+	"ihy/internal/jobs"
 	"ihy/internal/musicbrainz"
 	"ihy/internal/resolver"
 	"ihy/internal/scanner"
+	"ihy/internal/transcode"
 )
 
 func setupAPI(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir()})
+	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir()})
 	return srv
 }
 
 // setupAPIServer is the full harness: migrate + admin + scan + resolve
 // the fixtures, then serve the API with the given options. Returns the
 // connection for direct SQL manipulation in tests.
-func setupAPIServer(t *testing.T, opts Options) (*httptest.Server, *sql.DB) {
+func setupAPIServer(t *testing.T, opts Options) (*httptest.Server, *sql.DB, *jobs.Runner) {
 	t.Helper()
 	fixtureDir := filepath.Join("..", "..", "examples")
 	if _, err := os.Stat(fixtureDir); err != nil {
@@ -66,16 +71,42 @@ func setupAPIServer(t *testing.T, opts Options) (*httptest.Server, *sql.DB) {
 		t.Fatalf("resolve: %v", err)
 	}
 
+	// The export stack: River client with the export worker over the
+	// same (possibly fake) encoder, service wired into the server.
+	if opts.Encoder == nil {
+		opts.Encoder = transcode.FFmpeg{Bin: opts.FFmpegPath}
+	}
 	if opts.TranscodeDir == "" {
 		opts.TranscodeDir = t.TempDir()
 	}
+	exportStore, err := export.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("export store: %v", err)
+	}
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	workers := river.NewWorkers()
+	river.AddWorker(workers, export.NewWorker(conn, exportStore, opts.Encoder, 0))
+	runner, err := jobs.NewRunner(context.Background(), pool, workers)
+	if err != nil {
+		t.Fatalf("runner: %v", err)
+	}
+	if err := runner.Start(context.Background()); err != nil {
+		t.Fatalf("runner start: %v", err)
+	}
+	t.Cleanup(runner.Stop)
+	opts.Export = export.NewService(conn, pool, runner, exportStore)
+
 	server, err := NewServer(conn, opts)
 	if err != nil {
 		t.Fatalf("server: %v", err)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", NewAuth(conn).Middleware(gen.Handler(server)))
-	return httptest.NewServer(mux), conn
+	return httptest.NewServer(mux), conn, runner
 }
 
 func TestDisplayNamesAndBrowse(t *testing.T) {

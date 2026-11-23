@@ -63,6 +63,11 @@ type Result struct {
 type Resolver struct {
 	db      *sql.DB
 	fetcher Fetcher
+	// PostResolve, when set, runs after every successful resolve
+	// pass: the reconcile hook (main wires export re-enqueueing here).
+	// It must be cheap and non-blocking; failures are logged by its
+	// implementation, not fatal to the resolve.
+	PostResolve func()
 }
 
 func New(db *sql.DB, fetcher Fetcher) *Resolver {
@@ -172,6 +177,9 @@ func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
 		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
 	}
 	st.res.Pruned = p
+	if r.PostResolve != nil {
+		r.PostResolve()
+	}
 	log.Printf("resolver: finished in %s: %d artists, %d release-groups, %d releases, %d recordings, %d works, %d credits, %d aliases, %d conflicts, %d stale MBIDs; pruned %d releases, %d recordings, %d release-groups, %d works, %d artists",
 		time.Since(st.started).Round(time.Second),
 		st.res.Artists, st.res.Groups, st.res.Releases, st.res.Recordings,

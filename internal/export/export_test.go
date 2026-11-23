@@ -7,8 +7,11 @@ package export
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -45,6 +48,7 @@ type testHarness struct {
 	pool   *pgxpool.Pool
 	db     *sql.DB
 	runner *jobs.Runner
+	worker *Worker
 	enc    *fakeEnc
 	dir    string
 }
@@ -72,7 +76,8 @@ func newHarness(t *testing.T) *testHarness {
 		t.Fatal(err)
 	}
 	workers := river.NewWorkers()
-	river.AddWorker(workers, NewWorker(conn, store, enc))
+	w := NewWorker(conn, store, enc, 0)
+	river.AddWorker(workers, w)
 	runner, err := jobs.NewRunner(context.Background(), pool, workers)
 	if err != nil {
 		t.Fatalf("runner: %v", err)
@@ -81,7 +86,7 @@ func newHarness(t *testing.T) *testHarness {
 		t.Fatalf("start: %v", err)
 	}
 	t.Cleanup(runner.Stop)
-	return &testHarness{pool: pool, db: conn, runner: runner, enc: enc, dir: store.dir}
+	return &testHarness{pool: pool, db: conn, runner: runner, worker: w, enc: enc, dir: store.dir}
 }
 
 // seed builds the fixture library with real files on disk.
@@ -126,27 +131,50 @@ func (h *testHarness) createExport(t *testing.T, scopeType string, scopeMBID any
 	return id
 }
 
-// run enqueues the export job and waits for its terminal state.
+// run enqueues the export job and waits deterministically for its
+// completion via the River event subscription (never by polling).
 func (h *testHarness) run(t *testing.T, exportID int64) string {
 	t.Helper()
+	events, stop := h.runner.River.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
+	defer stop()
 	if _, err := h.runner.River.Insert(context.Background(), ExportArgs{ExportID: exportID}, nil); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
 	for {
-		var status string
-		if err := h.db.QueryRow(
-			`SELECT status FROM offline_export WHERE id = $1`, exportID).Scan(&status); err != nil {
+		var event *river.Event
+		select {
+		case event = <-events:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("export %d job neither completed nor failed", exportID)
+		}
+		if event.Job.Kind != "export_run" {
+			continue
+		}
+		var args ExportArgs
+		if err := json.Unmarshal(event.Job.EncodedArgs, &args); err != nil {
 			t.Fatal(err)
 		}
-		if status == "ready" || status == "error" {
-			return status
+		if args.ExportID != exportID {
+			continue
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("export %d did not reach terminal state (last: %s)", exportID, status)
+		if event.Kind == river.EventKindJobFailed {
+			last := event.Job.Errors[len(event.Job.Errors)-1]
+			t.Fatalf("export %d job failed permanently: %s: %s", exportID, last.At.Format(time.RFC3339), last.Error)
 		}
-		time.Sleep(20 * time.Millisecond)
+		break
 	}
+	var status string
+	var err error
+	err = h.db.QueryRow(
+		`SELECT status FROM offline_export WHERE id = $1`, exportID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The pass's own idle sweep removed it: also a terminal state.
+		return "deleted"
+	}
+	if err != nil {
+		t.Fatalf("status after pass: %v", err)
+	}
+	return status
 }
 
 func (h *testHarness) errorOf(t *testing.T, id int64) string {
@@ -247,6 +275,95 @@ func TestExportProfileFKBlocksUnknownProfile(t *testing.T) {
 	}
 	// The worker's defensive branch (profile row gone while queued)
 	// stays untestable through the FK; it exists for resilience only.
+}
+
+func TestIdleSweepRemovesUntouchedExports(t *testing.T) {
+	dsn := dbtest.Server(t)
+	if _, err := db.Migrate(dsn); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	enc := &fakeEnc{}
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := river.NewWorkers()
+	// A one-hour TTL with an injectable clock: tests advance the clock
+	// instead of sleeping out real time.
+	base := time.Now()
+	w := NewWorker(conn, store, enc, time.Hour)
+	w.now = func() time.Time { return base }
+	river.AddWorker(workers, w)
+	runner, err := jobs.NewRunner(context.Background(), pool, workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runner.Stop)
+
+	h := &testHarness{pool: pool, db: conn, runner: runner, worker: w, enc: enc, dir: store.dir}
+	h.seed(t)
+	id := h.createExport(t, "all", nil, "opus-96")
+	if status := h.run(t, id); status != "ready" {
+		t.Fatalf("status = %s", status)
+	}
+	if keys := storeKeys(t, h.dir); len(keys) == 0 {
+		t.Fatal("no outputs to sweep")
+	}
+
+	// Advance the clock past the TTL and run a second pass (any later
+	// reconcile): the never-downloaded export and its outputs go away
+	// during that pass, which reports the deleted terminal state.
+	base = base.Add(2 * time.Hour)
+	if status := h.run(t, id); status != "deleted" {
+		t.Fatalf("second pass status = %s, want deleted", status)
+	}
+	var n int
+	if err := conn.QueryRow(`SELECT count(*) FROM offline_export`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("idle export survived the sweep (%d left)", n)
+	}
+	if keys := storeKeys(t, h.dir); len(keys) != 0 {
+		t.Errorf("outputs survived their export's removal: %v", keys)
+	}
+}
+
+func TestEnqueueAllReconcilesEveryExport(t *testing.T) {
+	h := newHarness(t)
+	h.seed(t)
+	id1 := h.createExport(t, "all", nil, "opus-96")
+	id2 := h.createExport(t, "all", nil, "opus-96")
+	if err := EnqueueAll(context.Background(), h.runner.River, h.db); err != nil {
+		t.Fatal(err)
+	}
+	// Both exports must have a queued pass (states available/scheduled
+	// for the same kind+args).
+	var n int
+	if err := h.db.QueryRow(`
+		SELECT count(DISTINCT (args->>'ExportID'))
+		FROM river_job WHERE kind = 'export_run'
+		  AND args->>'ExportID' IN ($1::text, $2::text)`,
+		strconv.FormatInt(id1, 10), strconv.FormatInt(id2, 10)).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("reconcile enqueued %d/2 exports", n)
+	}
 }
 
 func storeKeys(t *testing.T, dir string) []string {

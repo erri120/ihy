@@ -19,6 +19,7 @@ import (
 	"ihy/internal/api/gen"
 	"ihy/internal/auth"
 	"ihy/internal/display"
+	"ihy/internal/export"
 	"ihy/internal/stream"
 	"ihy/internal/transcode"
 )
@@ -32,6 +33,7 @@ type Server struct {
 	auth      *Auth
 	stream    *stream.Service
 	transcode *transcode.Service
+	export    *export.Service
 }
 
 // Options configures the API server beyond the database.
@@ -43,6 +45,8 @@ type Options struct {
 	TTL               time.Duration
 	// Encoder overrides the ffmpeg implementation (tests).
 	Encoder transcode.Encoder
+	// Export serves the offline-export endpoints; nil disables them.
+	Export *export.Service
 }
 
 func NewServer(db *sql.DB, opts Options) (*Server, error) {
@@ -54,7 +58,7 @@ func NewServer(db *sql.DB, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{db: db, auth: NewAuth(db), stream: stream.NewService(db), transcode: svc}, nil
+	return &Server{db: db, auth: NewAuth(db), stream: stream.NewService(db), transcode: svc, export: opts.Export}, nil
 }
 
 // ptr and uuidOf adapt strings to the generated optional/UUID types.
