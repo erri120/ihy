@@ -54,6 +54,10 @@ type Config struct {
 	// TranscodeDir is the disposable transcode output mount
 	// (IHY_TRANSCODE_DIR, default "./data/transcode").
 	TranscodeDir string
+	// ExportDir is the durable offline export store
+	// (IHY_EXPORT_DIR, default "./data/exports"). Exports are
+	// user-managed durable data, never evicted by the server.
+	ExportDir string
 	// FFmpegPath is the ffmpeg binary used for transcoding
 	// (IHY_FFMPEG_PATH, default "ffmpeg" from PATH). The server
 	// refuses to start when the binary is missing or broken.
@@ -155,6 +159,7 @@ func FromEnv() (Config, error) {
 
 	c.ArtworkDir = envDefault("IHY_ARTWORK_DIR", "./data/artwork")
 	c.TranscodeDir = envDefault("IHY_TRANSCODE_DIR", "./data/transcode")
+	c.ExportDir = envDefault("IHY_EXPORT_DIR", "./data/exports")
 	c.FFmpegPath = envDefault("IHY_FFMPEG_PATH", "ffmpeg")
 	c.TranscodeMaxBytes = 0
 	if v := os.Getenv("IHY_TRANSCODE_MAX_BYTES"); v != "" {

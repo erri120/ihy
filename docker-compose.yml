@@ -43,6 +43,7 @@ services:
     volumes:
       - ${IHY_LIBRARY:?set in .env}:/music:ro
       - artwork:/data/artwork
+      - exports:/data/exports
     tmpfs:
       # Transcode output is a disposable cache: keep it off persistent
       # storage and size it explicitly. The app also evicts oldest
@@ -71,3 +72,4 @@ services:
 volumes:
   dbdata:
   artwork:
+  exports:

@@ -41,6 +41,21 @@ var _ Encoder = (*FFmpeg)(nil)
 // FFmpeg shells out to the ffmpeg binary (IHY_FFMPEG_PATH).
 type FFmpeg struct {
 	Bin string
+	// slots, when non-nil, caps concurrent encodes across every
+	// holder of the same FFmpeg value: on-demand transcode and
+	// export workers share one instance from main so streaming
+	// never starves.
+	slots chan struct{}
+}
+
+// NewFFmpeg builds the encoder with a global concurrency cap shared
+// by all holders of the returned value.
+func NewFFmpeg(bin string, maxConcurrent int) FFmpeg {
+	f := FFmpeg{Bin: bin}
+	if maxConcurrent > 0 {
+		f.slots = make(chan struct{}, maxConcurrent)
+	}
+	return f
 }
 
 // Check verifies the binary exists and runs; called at startup so a
@@ -54,8 +69,17 @@ func (f FFmpeg) Check(ctx context.Context) error {
 }
 
 // Encode runs one transcode. Context cancellation (client disconnect,
-// superseded warm job) kills the process.
+// superseded warm job) kills the process. The shared slot, when
+// configured, serializes encodes across on-demand and export work.
 func (f FFmpeg) Encode(ctx context.Context, srcPath string, p Profile, outPath string) error {
+	if f.slots != nil {
+		select {
+		case f.slots <- struct{}{}:
+			defer func() { <-f.slots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	cmd := exec.CommandContext(ctx, f.Bin,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", srcPath,

@@ -209,6 +209,45 @@ INSERT INTO transcode_profile (name, container, codec, bitrate_kbps)
 VALUES ('opus-96', 'ogg', 'libopus', 96), ('opus-128', 'ogg', 'libopus', 128)
 ON CONFLICT (name) DO NOTHING;
 
+-- Offline exports: durable, per-user resources for client offline
+-- mode (docs/STREAMING.md phase 3). Lifecycle: pending -> running ->
+-- ready (or error); reconcile with library changes re-runs the job.
+-- Exports never disappear on a server-side condition except the
+-- opt-in idle TTL; removal is explicit.
+CREATE TABLE offline_export (
+    id               bigserial PRIMARY KEY,
+    user_id          bigint NOT NULL REFERENCES "user",
+    name             text NOT NULL DEFAULT '',
+    scope_type       text NOT NULL,      -- all | artist | release_group | release
+    -- Polymorphic target of the scope (artist/release/release_group
+    -- MBID); no FK because the target table depends on scope_type.
+    scope_mbid       uuid,
+    -- The output profile; deleting a profile that exports reference
+    -- is rejected by this FK (update or delete the export first).
+    profile_name     text NOT NULL REFERENCES transcode_profile (name),
+    status           text NOT NULL DEFAULT 'pending',
+    error            text NOT NULL DEFAULT '',
+    last_download_at timestamptz,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+-- Export manifest rows: one per library file in scope. The output is
+-- content-addressed in the export store (output_key), shared across
+-- exports and users; removing an export only deletes store files no
+-- other export_file row references.
+CREATE TABLE export_file (
+    id         bigserial PRIMARY KEY,
+    export_id  bigint NOT NULL REFERENCES offline_export ON DELETE CASCADE,
+    file_id    bigint NOT NULL REFERENCES file,
+    output_key text NOT NULL,           -- content-addressed store file name
+    size_bytes bigint NOT NULL DEFAULT 0,
+    sha256     text NOT NULL DEFAULT '',
+    state      text NOT NULL DEFAULT 'pending',  -- pending | transcoding | done | error
+    UNIQUE (export_id, file_id)
+);
+CREATE INDEX export_file_output_key_idx ON export_file (output_key);
+
 -- Display-name preferences: ordered locale chain per entity type +
 -- name-history policy for artists (current | at_release | pinned).
 CREATE TABLE display_pref (

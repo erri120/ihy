@@ -24,6 +24,7 @@ import (
 	"ihy/internal/auth"
 	"ihy/internal/config"
 	"ihy/internal/db"
+	"ihy/internal/export"
 	"ihy/internal/jobs"
 	"ihy/internal/musicbrainz"
 	"ihy/internal/resolver"
@@ -65,7 +66,19 @@ func main() {
 		log.Fatalf("open job pool: %v", err)
 	}
 	defer pool.Close()
-	runner, err := jobs.NewRunner(context.Background(), pool, river.NewWorkers())
+
+	// One encoder instance shared by the on-demand transcode path and
+	// the export worker: their global ffmpeg concurrency cap lives
+	// here, so a running export never starves streaming entirely.
+	enc := transcode.NewFFmpeg(cfg.FFmpegPath, 1)
+	exportStore, err := export.NewStore(cfg.ExportDir)
+	if err != nil {
+		log.Fatalf("export store: %v", err)
+	}
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, export.NewWorker(conn, exportStore, enc))
+	runner, err := jobs.NewRunner(context.Background(), pool, workers)
 	if err != nil {
 		log.Fatalf("job runner: %v", err)
 	}
@@ -146,6 +159,7 @@ func main() {
 		TranscodeDir:      cfg.TranscodeDir,
 		TranscodeMaxBytes: cfg.TranscodeMaxBytes,
 		SpeculativeTTL:    cfg.TranscodeSpeculativeTTL,
+		Encoder:           enc,
 	})
 	if err != nil {
 		log.Fatalf("api server: %v", err)
