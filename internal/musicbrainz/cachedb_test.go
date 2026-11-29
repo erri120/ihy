@@ -23,7 +23,15 @@ func TestEnsureCacheDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCacheDB: %v", err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() {
+		conn.Close()
+		adminConn, err := sql.Open("pgx", admin)
+		if err != nil {
+			return
+		}
+		defer adminConn.Close()
+		adminConn.Exec(`DROP DATABASE IF EXISTS ihy_mb_cache_test`)
+	})
 
 	// Repeat: tolerated (the whole point is surviving resets).
 	again, err := EnsureCacheDB(context.Background(), dsn)
@@ -32,6 +40,10 @@ func TestEnsureCacheDB(t *testing.T) {
 	}
 	again.Close()
 
+	// Start from a known-empty table: the DB may predate this run.
+	if _, err := conn.Exec(`DELETE FROM mb_cache`); err != nil {
+		t.Fatalf("clear cache: %v", err)
+	}
 	if _, err := conn.Exec(
 		`INSERT INTO mb_cache (url_hash, url, body, fetched_at)
 		 VALUES ('aa', '/x', '{}', now())`); err != nil {
