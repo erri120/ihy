@@ -131,21 +131,28 @@ func main() {
 			live := musicbrainz.NewLiveTransport(http.DefaultTransport, interval)
 			log.Printf("MusicBrainz: %s at %.1f req/s", cfg.MBBaseURL, cfg.MBRateLimit)
 			var rt http.RoundTripper = live
-			// Dev/offline mode: serve recorded entities from the
-			// replay manifest instead of the API; misses still go
-			// live. Production leaves this unset.
+			// Replay mode (fixtures, offline dev): serve recorded
+			// entities from the replay manifest; misses go live.
+			// Writing the corpus is explicit (IHY_MB_RECORD=1):
+			// pointing at a replay dir never writes it, so real
+			// libraries cannot litter testdata; the MB cache
+			// database is the durable store. Production leaves
+			// both unset.
 			if dir := os.Getenv("IHY_MB_REPLAYS"); dir != "" {
 				replay, err := musicbrainz.NewReplayTransport(dir)
 				if err != nil {
 					log.Printf("replays: %v (falling back to live)", err)
-				} else {
+				} else if os.Getenv("IHY_MB_RECORD") == "1" {
 					record, err := musicbrainz.NewRecordingTransport(dir, live)
 					if err != nil {
 						log.Printf("recording transport: %v (falling back to live)", err)
 					} else {
 						rt = musicbrainz.NewReplayFirstTransport(replay, record)
-						log.Printf("MusicBrainz: replay-first from %s", dir)
+						log.Printf("MusicBrainz: replay-first from %s (recording)", dir)
 					}
+				} else {
+					rt = musicbrainz.NewReplayFirstTransport(replay, live)
+					log.Printf("MusicBrainz: replay-first from %s (read-only)", dir)
 				}
 			}
 			fetcher := musicbrainz.NewClient(

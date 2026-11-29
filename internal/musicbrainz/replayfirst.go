@@ -1,6 +1,9 @@
-// Replay-first transport: serve recorded URLs offline, record and
-// store misses live. Lets the recording driver re-traverse recorded
-// entities (relation recursion) without touching the API for them.
+// Replay-first transport: serve recorded URLs offline, send misses to
+// the configured fallback transport (a RecordingTransport only when
+// recording is explicitly requested, plain live otherwise). Lets the
+// recording driver re-traverse recorded entities (relation recursion)
+// without touching the API for them, while read-only replay use never
+// writes the corpus.
 package musicbrainz
 
 import "net/http"
@@ -11,12 +14,15 @@ import "net/http"
 // fetched live and recorded.
 type ReplayFirstTransport struct {
 	replay *ReplayTransport
-	record *RecordingTransport
+	// record is whatever serves misses: a RecordingTransport when
+	// recording is explicit, plain live otherwise. Read-only use is
+	// the default: pointing at a replay dir must never write it.
+	record http.RoundTripper
 }
 
 var _ http.RoundTripper = (*ReplayFirstTransport)(nil)
 
-func NewReplayFirstTransport(replay *ReplayTransport, record *RecordingTransport) *ReplayFirstTransport {
+func NewReplayFirstTransport(replay *ReplayTransport, record http.RoundTripper) *ReplayFirstTransport {
 	return &ReplayFirstTransport{replay: replay, record: record}
 }
 

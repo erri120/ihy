@@ -40,7 +40,7 @@ test-e2e:
 # schema fold and never re-fetches known MBIDs.
 DEV_ENV := DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=ihy DB_PASSWORD=ihy DB_DATABASE=ihy_dev \
 	IHY_MB_CACHE_DSN=postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable \
-	IHY_LIBRARIES=$(IHY_LIBRARIES) IHY_MB_REPLAYS=$(CURDIR)/internal/musicbrainz/testdata/replays
+	IHY_LIBRARIES=$(IHY_LIBRARIES)
 
 # Library for dev runs; override for any read-only path.
 IHY_LIBRARIES ?= $(CURDIR)/examples
@@ -88,7 +88,6 @@ db-ui:
 		nohup env DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=ihy DB_PASSWORD=ihy \
 			DB_DATABASE=ihy_dev IHY_MB_CACHE_DSN=postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable \
 			IHY_LIBRARIES=$(IHY_LIBRARIES) \
-			IHY_MB_REPLAYS=$(CURDIR)/internal/musicbrainz/testdata/replays \
 			$(CURDIR)/ihy >/tmp/ihy-dev.log 2>&1 & \
 	fi
 	@until curl -sf http://127.0.0.1:7731/healthz >/dev/null; do sleep 0.5; done
