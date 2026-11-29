@@ -84,6 +84,15 @@ type run struct {
 	res      Result
 	wanted   map[string][]musicbrainz.MBID
 	confRows []conflictRow
+	// seen memoizes completed lookups ("artist:<mbid>", ...): the
+	// depth-first fetch touches the same artist from many recordings
+	// and must fetch it once.
+	seen map[string]bool
+	// filesByRecording/filesByRelease index the scanned files by the
+	// MBIDs their tags reference, so a freshly upserted entity links
+	// its files immediately instead of waiting for the pass to end.
+	filesByRecording map[string][]fileTags
+	filesByRelease   map[string][]fileTags
 
 	mu      sync.Mutex
 	started time.Time
@@ -146,7 +155,14 @@ type conflictRow struct {
 // It logs when it starts, every minute with a rough completion
 // estimate, and when it ends (with the summary) or fails.
 func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
-	st := &run{r: r, wanted: map[string][]musicbrainz.MBID{}, started: time.Now()}
+	st := &run{
+		r:                r,
+		wanted:           map[string][]musicbrainz.MBID{},
+		seen:             map[string]bool{},
+		filesByRecording: map[string][]fileTags{},
+		filesByRelease:   map[string][]fileTags{},
+		started:          time.Now(),
+	}
 
 	files, err := r.loadFiles(ctx)
 	if err != nil {
@@ -154,6 +170,7 @@ func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
 	}
 	st.res.Files = len(files)
 	st.collect(files)
+	st.indexFiles(files)
 	log.Printf("resolver: starting: %d files, %d known lookups (the set grows as relationships are traversed)",
 		st.res.Files, st.totalKnown())
 

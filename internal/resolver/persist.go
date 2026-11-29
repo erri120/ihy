@@ -11,17 +11,16 @@ import (
 	"ihy/internal/musicbrainz"
 )
 
-// fetch pulls every wanted entity and persists it, in dependency
-// order: recordings and works first (their relationships reveal
-// additional artists that only exist inside payloads, e.g. performers
-// tagged without IDs), then artists, then release-groups and
-// releases, then all credits. A stale MBID (ErrNotFound) or an
-// upstream blip (ErrTransient, after the client's retries) is skipped
-// and counted; only systemic errors abort the run.
+// fetch pulls every wanted entity and persists it. The recording
+// crawl is depth-first: each recording fetches and persists its
+// artists and work first, then upserts the recording with credits,
+// aliases and file links in the same breath. The graph therefore
+// grows recording by recording during the crawl instead of landing in
+// one batch at the end, and a degraded pass keeps everything it
+// already landed. Tag-sourced artists follow, then release-groups and
+// releases (independent rows; the files' release links happen per
+// release). Only systemic errors abort the run.
 func (st *run) fetch(ctx context.Context) error {
-	var recordings []musicbrainz.Recording
-	var works []musicbrainz.Work
-
 	for _, m := range snapshot(st.wanted["recording"]) {
 		rec, err := st.r.fetcher.Recording(ctx, m)
 		if notFound(err) {
@@ -42,147 +41,19 @@ func (st *run) fetch(ctx context.Context) error {
 			return fmt.Errorf("recording %s: %w", m, err)
 		}
 		st.markDone()
-		recordings = append(recordings, rec)
-		st.wantedArtists(rec.Relations)
-		st.wantedWorks(rec.Relations)
-	}
-	for _, m := range snapshot(st.wanted["work"]) {
-		w, err := st.r.fetcher.Work(ctx, m)
-		if notFound(err) {
-			st.res.NotFound++
-			st.markDone()
-			continue
-		}
-		if err != nil {
-			// A transient upstream failure after retries skips
-			// this lookup: the pass degrades gracefully, the
-			// entity lands on a later pass (failures are never
-			// cached). Systemic errors still abort.
-			if errors.Is(err, musicbrainz.ErrTransient) {
-				st.res.Transient++
-				st.markDone()
-				continue
-			}
-			return fmt.Errorf("work %s: %w", m, err)
-		}
-		st.markDone()
-		works = append(works, w)
-		st.wantedArtists(w.Relations)
-	}
-	for _, m := range snapshot(st.wanted["artist"]) {
-		a, err := st.r.fetcher.Artist(ctx, m)
-		if notFound(err) {
-			st.res.NotFound++
-			st.markDone()
-			continue
-		}
-		if err != nil {
-			// A transient upstream failure after retries skips
-			// this lookup: the pass degrades gracefully, the
-			// entity lands on a later pass (failures are never
-			// cached). Systemic errors still abort.
-			if errors.Is(err, musicbrainz.ErrTransient) {
-				st.res.Transient++
-				st.markDone()
-				continue
-			}
-			return fmt.Errorf("artist %s: %w", m, err)
-		}
-		st.markDone()
-		if err := st.r.upsertArtist(ctx, a); err != nil {
+
+		// Persist what this recording references before the
+		// recording itself: credits and work links JOIN these
+		// tables server-side and would drop rows otherwise.
+		if err := st.ensureRelArtists(ctx, rec.Relations); err != nil {
 			return err
 		}
-		st.res.Artists++
-		n, err := st.r.putAliases(ctx, "artist", a.MBID, artistAliases(a))
-		if err != nil {
+		if err := st.ensureCreditArtists(ctx, rec.ArtistCredit); err != nil {
 			return err
 		}
-		st.res.Aliases += n
-	}
-	for _, m := range snapshot(st.wanted["release-group"]) {
-		rg, err := st.r.fetcher.ReleaseGroup(ctx, m)
-		if notFound(err) {
-			st.res.NotFound++
-			st.markDone()
-			continue
-		}
-		if err != nil {
-			// A transient upstream failure after retries skips
-			// this lookup: the pass degrades gracefully, the
-			// entity lands on a later pass (failures are never
-			// cached). Systemic errors still abort.
-			if errors.Is(err, musicbrainz.ErrTransient) {
-				st.res.Transient++
-				st.markDone()
-				continue
-			}
-			return fmt.Errorf("release-group %s: %w", m, err)
-		}
-		st.markDone()
-		if err := st.r.upsertReleaseGroup(ctx, rg); err != nil {
+		if err := st.ensureWorks(ctx, rec.Relations); err != nil {
 			return err
 		}
-		st.res.Groups++
-		n, err := st.r.putCredits(ctx, "release_group", rg.MBID, creditRows("artist-credit", rg.ArtistCredit))
-		if err != nil {
-			return err
-		}
-		st.res.Credits += n
-		n, err = st.r.putAliases(ctx, "release_group", rg.MBID, mbAliases(rg.Aliases))
-		if err != nil {
-			return err
-		}
-		st.res.Aliases += n
-	}
-	for _, m := range snapshot(st.wanted["release"]) {
-		rel, err := st.r.fetcher.Release(ctx, m)
-		if notFound(err) {
-			st.res.NotFound++
-			st.markDone()
-			continue
-		}
-		if err != nil {
-			// A transient upstream failure after retries skips
-			// this lookup: the pass degrades gracefully, the
-			// entity lands on a later pass (failures are never
-			// cached). Systemic errors still abort.
-			if errors.Is(err, musicbrainz.ErrTransient) {
-				st.res.Transient++
-				st.markDone()
-				continue
-			}
-			return fmt.Errorf("release %s: %w", m, err)
-		}
-		st.markDone()
-		if err := st.r.upsertRelease(ctx, rel); err != nil {
-			return err
-		}
-		st.res.Releases++
-		n, err := st.r.putCredits(ctx, "release", rel.MBID, creditRows("artist-credit", rel.ArtistCredit))
-		if err != nil {
-			return err
-		}
-		st.res.Credits += n
-	}
-	// Works must be persisted before recordings: the recording->work
-	// links reference the work rows.
-	for _, w := range works {
-		if err := st.r.upsertWork(ctx, w); err != nil {
-			return err
-		}
-		st.res.Works++
-		n, err := st.r.putWorkCredits(ctx, w)
-		if err != nil {
-			return err
-		}
-		st.res.Credits += n
-		n, err = st.r.putAliases(ctx, "work", w.MBID, mbAliases(w.Aliases))
-		if err != nil {
-			return err
-		}
-		st.res.Aliases += n
-	}
-	for _, rec := range recordings {
 		if err := st.r.upsertRecording(ctx, rec); err != nil {
 			return err
 		}
@@ -197,6 +68,263 @@ func (st *run) fetch(ctx context.Context) error {
 			return err
 		}
 		st.res.Aliases += n
+		if err := st.linkRecordFiles(ctx, rec.MBID); err != nil {
+			return err
+		}
+	}
+	// Tag-sourced artists (album artist, composer) and any artist
+	// discovered from work relations: fetched for their own sake.
+	for _, m := range snapshot(st.wanted["artist"]) {
+		if err := st.ensureArtist(ctx, m); err != nil {
+			return err
+		}
+	}
+	// Stragglers: works referenced by recordings whose ensure ran
+	// before a later-discovered work relation. Memoized, so already
+	// handled works are free.
+	for _, m := range snapshot(st.wanted["work"]) {
+		if err := st.ensureWork(ctx, m); err != nil {
+			return err
+		}
+	}
+	for _, m := range snapshot(st.wanted["release-group"]) {
+		if err := st.ensureReleaseGroup(ctx, m); err != nil {
+			return err
+		}
+	}
+	for _, m := range snapshot(st.wanted["release"]) {
+		if err := st.ensureRelease(ctx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// seenKey namespaces memoization keys per entity type.
+func seenKey(entity string, m musicbrainz.MBID) string {
+	return entity + ":" + string(m)
+}
+
+// lookup runs one upstream fetch with the shared skip semantics: a
+// stale MBID or a transient blip counts and moves on; only systemic
+// errors propagate.
+func (st *run) lookup(entity string, m musicbrainz.MBID, fn func() error) error {
+	key := seenKey(entity, m)
+	if st.seen[key] {
+		return nil
+	}
+	st.seen[key] = true
+	err := fn()
+	if notFound(err) {
+		st.res.NotFound++
+		st.markDone()
+		return nil
+	}
+	if err != nil {
+		// A transient upstream failure after retries skips this
+		// lookup: the pass degrades gracefully, the entity lands
+		// on a later pass (failures are never cached). Systemic
+		// errors still abort.
+		if errors.Is(err, musicbrainz.ErrTransient) {
+			st.res.Transient++
+			st.markDone()
+			return nil
+		}
+		return fmt.Errorf("%s %s: %w", entity, m, err)
+	}
+	st.markDone()
+	return nil
+}
+
+// ensureArtist fetches and persists one artist (memoized).
+func (st *run) ensureArtist(ctx context.Context, m musicbrainz.MBID) error {
+	return st.lookup("artist", m, func() error {
+		a, err := st.r.fetcher.Artist(ctx, m)
+		if err != nil {
+			return err
+		}
+		if err := st.r.upsertArtist(ctx, a); err != nil {
+			return err
+		}
+		st.res.Artists++
+		n, err := st.r.putAliases(ctx, "artist", a.MBID, artistAliases(a))
+		if err != nil {
+			return err
+		}
+		st.res.Aliases += n
+		return nil
+	})
+}
+
+// ensureWork fetches and persists one work (memoized).
+func (st *run) ensureWork(ctx context.Context, m musicbrainz.MBID) error {
+	return st.lookup("work", m, func() error {
+		w, err := st.r.fetcher.Work(ctx, m)
+		if err != nil {
+			return err
+		}
+		if err := st.r.upsertWork(ctx, w); err != nil {
+			return err
+		}
+		st.res.Works++
+		// The work's writing credits (composer, lyricist) reference
+		// artists that may not exist yet; ensure them BEFORE the
+		// credits are written, or the server-side JOIN drops the
+		// rows and the artists end up uncredited (and pruned).
+		if err := st.ensureRelArtists(ctx, w.Relations); err != nil {
+			return err
+		}
+		n, err := st.r.putWorkCredits(ctx, w)
+		if err != nil {
+			return err
+		}
+		st.res.Credits += n
+		n, err = st.r.putAliases(ctx, "work", w.MBID, mbAliases(w.Aliases))
+		if err != nil {
+			return err
+		}
+		st.res.Aliases += n
+		return nil
+	})
+}
+
+// ensureReleaseGroup fetches and persists one release group (memoized).
+func (st *run) ensureReleaseGroup(ctx context.Context, m musicbrainz.MBID) error {
+	return st.lookup("release-group", m, func() error {
+		rg, err := st.r.fetcher.ReleaseGroup(ctx, m)
+		if err != nil {
+			return err
+		}
+		if err := st.r.upsertReleaseGroup(ctx, rg); err != nil {
+			return err
+		}
+		st.res.Groups++
+		n, err := st.r.putCredits(ctx, "release_group", rg.MBID, creditRows("artist-credit", rg.ArtistCredit))
+		if err != nil {
+			return err
+		}
+		st.res.Credits += n
+		n, err = st.r.putAliases(ctx, "release_group", rg.MBID, mbAliases(rg.Aliases))
+		if err != nil {
+			return err
+		}
+		st.res.Aliases += n
+		return nil
+	})
+}
+
+// ensureRelease fetches and persists one release (memoized) and links
+// the files tagged with it.
+func (st *run) ensureRelease(ctx context.Context, m musicbrainz.MBID) error {
+	return st.lookup("release", m, func() error {
+		rel, err := st.r.fetcher.Release(ctx, m)
+		if err != nil {
+			return err
+		}
+		if err := st.r.upsertRelease(ctx, rel); err != nil {
+			return err
+		}
+		st.res.Releases++
+		n, err := st.r.putCredits(ctx, "release", rel.MBID, creditRows("artist-credit", rel.ArtistCredit))
+		if err != nil {
+			return err
+		}
+		st.res.Credits += n
+		if err := st.linkReleaseFiles(ctx, rel.MBID); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// ensureWorks runs the work relations of one payload through
+// ensureWork and records them as wanted for the straggler loop.
+func (st *run) ensureWorks(ctx context.Context, rels []musicbrainz.Relation) error {
+	for _, rel := range rels {
+		if rel.TargetType != "work" || rel.Work == nil || rel.Work.MBID == "" {
+			continue
+		}
+		if !containsMBID(st.wanted["work"], rel.Work.MBID) {
+			st.wanted["work"] = append(st.wanted["work"], rel.Work.MBID)
+		}
+		if err := st.ensureWork(ctx, rel.Work.MBID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureCreditArtists fetches the artists named in an artist-credit
+// before the credits that reference them are written. Their IDs are
+// not part of the tag-sourced wanted set; without this, recording
+// credits would silently drop them.
+func (st *run) ensureCreditArtists(ctx context.Context, credit []musicbrainz.ArtistCreditEntry) error {
+	for _, c := range credit {
+		if c.Artist.MBID == "" || c.Artist.MBID == vaArtistMBID {
+			continue
+		}
+		if !containsMBID(st.wanted["artist"], c.Artist.MBID) {
+			st.wanted["artist"] = append(st.wanted["artist"], c.Artist.MBID)
+		}
+		if err := st.ensureArtist(ctx, c.Artist.MBID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// indexFiles buckets the scanned files by the recording and release
+// MBIDs their tags reference (the standalone marker suppresses
+// release linking).
+func (st *run) indexFiles(files []fileTags) {
+	for _, f := range files {
+		if rec := first(f.tags, "MUSICBRAINZ_TRACKID"); strings.TrimSpace(rec) != "" {
+			st.filesByRecording[strings.TrimSpace(rec)] = append(st.filesByRecording[strings.TrimSpace(rec)], f)
+		}
+		if first(f.tags, "ALBUM") == standaloneMarker {
+			continue
+		}
+		if rel := strings.TrimSpace(first(f.tags, "MUSICBRAINZ_ALBUMID")); rel != "" {
+			st.filesByRelease[rel] = append(st.filesByRelease[rel], f)
+		}
+	}
+}
+
+// linkRecordFiles points the files tagged with this recording at the
+// freshly written recording row. The release link waits for the
+// release pass (its row does not exist yet).
+func (st *run) linkRecordFiles(ctx context.Context, mbid musicbrainz.MBID) error {
+	files := st.filesByRecording[string(mbid)]
+	if len(files) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(files))
+	for i, f := range files {
+		ids[i] = f.id
+	}
+	if _, err := st.r.db.ExecContext(ctx,
+		`UPDATE file SET recording_mbid = $2::uuid WHERE id = ANY($1::bigint[])`,
+		ids, string(mbid)); err != nil {
+		return fmt.Errorf("link files to recording %s: %w", mbid, err)
+	}
+	return nil
+}
+
+// linkReleaseFiles points the files tagged with this release at the
+// freshly written release row.
+func (st *run) linkReleaseFiles(ctx context.Context, mbid musicbrainz.MBID) error {
+	files := st.filesByRelease[string(mbid)]
+	if len(files) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(files))
+	for i, f := range files {
+		ids[i] = f.id
+	}
+	if _, err := st.r.db.ExecContext(ctx,
+		`UPDATE file SET release_mbid = $2::uuid WHERE id = ANY($1::bigint[])`,
+		ids, string(mbid)); err != nil {
+		return fmt.Errorf("link files to release %s: %w", mbid, err)
 	}
 	return nil
 }
@@ -223,6 +351,25 @@ func (st *run) wantedArtists(rels []musicbrainz.Relation) {
 			st.wanted["artist"] = append(st.wanted["artist"], rel.Artist.MBID)
 		}
 	}
+}
+
+// ensureRelArtists runs the artist targets of a payload's relations
+// through ensureArtist: their credit rows are written next (the
+// server-side JOIN drops credits for missing artists, and prune
+// removes artists without credits, so ordering here is what keeps
+// credited artists alive across passes).
+func (st *run) ensureRelArtists(ctx context.Context, rels []musicbrainz.Relation) error {
+	st.wantedArtists(rels)
+	for _, rel := range rels {
+		if rel.TargetType != "artist" || rel.Artist == nil || rel.Artist.MBID == "" ||
+			rel.Artist.MBID == vaArtistMBID {
+			continue
+		}
+		if err := st.ensureArtist(ctx, rel.Artist.MBID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // wantedWorks adds work targets of performance relationships to the
@@ -528,12 +675,19 @@ func (st *run) linkFiles(ctx context.Context, files []fileTags) error {
 		}
 		recordings[i] = first(f.tags, "MUSICBRAINZ_TRACKID")
 	}
+	// Guard each link with the graph row's existence: a stale or
+	// transiently-missed MBID leaves the file column NULL instead of
+	// violating the FK (and aborting the pass) on one bad row. The
+	// next pass fills it once the entity exists.
 	if _, err := st.r.db.ExecContext(ctx, `
 		UPDATE file SET
 			release_mbid = nullif(u.release, '')::uuid,
 			recording_mbid = nullif(u.recording, '')::uuid
 		FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(id, release, recording)
-		WHERE file.id = u.id`, ids, releases, recordings); err != nil {
+		WHERE file.id = u.id
+		  AND (u.release = '' OR EXISTS (SELECT 1 FROM release r WHERE r.mbid = nullif(u.release, '')::uuid))
+		  AND (u.recording = '' OR EXISTS (SELECT 1 FROM recording rec WHERE rec.mbid = nullif(u.recording, '')::uuid))`,
+		ids, releases, recordings); err != nil {
 		return fmt.Errorf("link files: %w", err)
 	}
 	return nil
