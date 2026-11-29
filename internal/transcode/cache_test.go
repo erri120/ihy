@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,6 +81,26 @@ func recv(t *testing.T, ch <-chan string, what string) string {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
 		return ""
+	}
+}
+
+// waitForFile waits for a filesystem side effect that lands shortly
+// after a signal: the worker renames the encoder's .part output to the
+// final name after Encode returns, so a written event does not yet
+// imply the final path exists. Bounded spin, no sleeps.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("%s never appeared", path)
+		default:
+			runtime.Gosched()
+		}
 	}
 }
 
@@ -239,9 +260,7 @@ func TestWarmWorkerProducesSpec(t *testing.T) {
 	}
 	for _, it := range items {
 		_, specName, _ := names(it.Key(), it.Profile.Container)
-		if _, err := os.Stat(filepath.Join(s.dir, specName)); err != nil {
-			t.Errorf("spec output missing for %s: %v", it.SrcPath, err)
-		}
+		waitForFile(t, filepath.Join(s.dir, specName))
 	}
 }
 
