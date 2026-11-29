@@ -75,7 +75,7 @@ func (st *run) fetch(ctx context.Context) error {
 	// Tag-sourced artists (album artist, composer) and any artist
 	// discovered from work relations: fetched for their own sake.
 	for _, m := range snapshot(st.wanted["artist"]) {
-		if err := st.ensureArtist(ctx, m); err != nil {
+		if _, err := st.ensureArtist(ctx, m); err != nil {
 			return err
 		}
 	}
@@ -83,17 +83,17 @@ func (st *run) fetch(ctx context.Context) error {
 	// before a later-discovered work relation. Memoized, so already
 	// handled works are free.
 	for _, m := range snapshot(st.wanted["work"]) {
-		if err := st.ensureWork(ctx, m); err != nil {
+		if _, err := st.ensureWork(ctx, m); err != nil {
 			return err
 		}
 	}
 	for _, m := range snapshot(st.wanted["release-group"]) {
-		if err := st.ensureReleaseGroup(ctx, m); err != nil {
+		if _, err := st.ensureReleaseGroup(ctx, m); err != nil {
 			return err
 		}
 	}
 	for _, m := range snapshot(st.wanted["release"]) {
-		if err := st.ensureRelease(ctx, m); err != nil {
+		if _, err := st.ensureRelease(ctx, m); err != nil {
 			return err
 		}
 	}
@@ -105,66 +105,78 @@ func seenKey(entity string, m musicbrainz.MBID) string {
 	return entity + ":" + string(m)
 }
 
+// Skip reasons a lookup can settle with: the entity could not be
+// placed this pass (stale MBID, upstream blip) or a dependency of it
+// could not (a release whose release-group failed). Callers propagate
+// the kind upward so dependent entities skip with the same reason.
+const (
+	skipNone      = ""
+	skipNotFound  = "notfound"
+	skipTransient = "transient"
+)
+
 // lookup runs one upstream fetch with the shared skip semantics: a
 // stale MBID or a transient blip counts and moves on; only systemic
-// errors propagate.
-func (st *run) lookup(entity string, m musicbrainz.MBID, fn func() error) error {
+// errors propagate. The returned kind lets callers skip dependents
+// with the same reason.
+func (st *run) lookup(entity string, m musicbrainz.MBID, fn func() (string, error)) (string, error) {
 	key := seenKey(entity, m)
 	if st.seen[key] {
-		return nil
+		return skipNone, nil
 	}
 	st.seen[key] = true
-	err := fn()
-	if notFound(err) {
-		st.res.NotFound++
-		st.markDone()
-		return nil
-	}
+	kind, err := fn()
 	if err != nil {
-		// A transient upstream failure after retries skips this
-		// lookup: the pass degrades gracefully, the entity lands
-		// on a later pass (failures are never cached). Systemic
-		// errors still abort.
-		if errors.Is(err, musicbrainz.ErrTransient) {
-			st.res.Transient++
-			st.markDone()
-			return nil
+		if notFound(err) {
+			kind = skipNotFound
+		} else if errors.Is(err, musicbrainz.ErrTransient) {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			kind = skipTransient
+		} else {
+			return skipNone, fmt.Errorf("%s %s: %w", entity, m, err)
 		}
-		return fmt.Errorf("%s %s: %w", entity, m, err)
+	}
+	if kind == skipNotFound {
+		st.res.NotFound++
+	} else if kind == skipTransient {
+		st.res.Transient++
 	}
 	st.markDone()
-	return nil
+	return kind, nil
 }
 
 // ensureArtist fetches and persists one artist (memoized).
-func (st *run) ensureArtist(ctx context.Context, m musicbrainz.MBID) error {
-	return st.lookup("artist", m, func() error {
+func (st *run) ensureArtist(ctx context.Context, m musicbrainz.MBID) (string, error) {
+	return st.lookup("artist", m, func() (string, error) {
 		a, err := st.r.fetcher.Artist(ctx, m)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := st.r.upsertArtist(ctx, a); err != nil {
-			return err
+			return "", err
 		}
 		st.res.Artists++
 		n, err := st.r.putAliases(ctx, "artist", a.MBID, artistAliases(a))
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Aliases += n
-		return nil
+		return skipNone, nil
 	})
 }
 
 // ensureWork fetches and persists one work (memoized).
-func (st *run) ensureWork(ctx context.Context, m musicbrainz.MBID) error {
-	return st.lookup("work", m, func() error {
+func (st *run) ensureWork(ctx context.Context, m musicbrainz.MBID) (string, error) {
+	return st.lookup("work", m, func() (string, error) {
 		w, err := st.r.fetcher.Work(ctx, m)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := st.r.upsertWork(ctx, w); err != nil {
-			return err
+			return "", err
 		}
 		st.res.Works++
 		// The work's writing credits (composer, lyricist) reference
@@ -172,68 +184,91 @@ func (st *run) ensureWork(ctx context.Context, m musicbrainz.MBID) error {
 		// credits are written, or the server-side JOIN drops the
 		// rows and the artists end up uncredited (and pruned).
 		if err := st.ensureRelArtists(ctx, w.Relations); err != nil {
-			return err
+			return "", err
 		}
 		n, err := st.r.putWorkCredits(ctx, w)
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Credits += n
 		n, err = st.r.putAliases(ctx, "work", w.MBID, mbAliases(w.Aliases))
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Aliases += n
-		return nil
+		return skipNone, nil
 	})
 }
 
-// ensureReleaseGroup fetches and persists one release group (memoized).
-func (st *run) ensureReleaseGroup(ctx context.Context, m musicbrainz.MBID) error {
-	return st.lookup("release-group", m, func() error {
+// ensureReleaseGroup fetches and persists one release group
+// (memoized).
+func (st *run) ensureReleaseGroup(ctx context.Context, m musicbrainz.MBID) (string, error) {
+	return st.lookup("release-group", m, func() (string, error) {
 		rg, err := st.r.fetcher.ReleaseGroup(ctx, m)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := st.r.upsertReleaseGroup(ctx, rg); err != nil {
-			return err
+			return "", err
 		}
 		st.res.Groups++
+		if err := st.ensureCreditArtists(ctx, rg.ArtistCredit); err != nil {
+			return "", err
+		}
 		n, err := st.r.putCredits(ctx, "release_group", rg.MBID, creditRows("artist-credit", rg.ArtistCredit))
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Credits += n
 		n, err = st.r.putAliases(ctx, "release_group", rg.MBID, mbAliases(rg.Aliases))
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Aliases += n
-		return nil
+		return skipNone, nil
 	})
 }
 
 // ensureRelease fetches and persists one release (memoized) and links
-// the files tagged with it.
-func (st *run) ensureRelease(ctx context.Context, m musicbrainz.MBID) error {
-	return st.lookup("release", m, func() error {
+// the files tagged with it. The payload's release-group is ensured
+// first: the row is a NOT NULL FK target, and the group may differ
+// from the file tags' group or have been transiently skipped earlier
+// in this pass. If the group cannot be placed, the release skips with
+// the same reason.
+func (st *run) ensureRelease(ctx context.Context, m musicbrainz.MBID) (string, error) {
+	return st.lookup("release", m, func() (string, error) {
 		rel, err := st.r.fetcher.Release(ctx, m)
 		if err != nil {
-			return err
+			return "", err
+		}
+		if rel.ReleaseGroup.MBID == "" {
+			// A release without a group cannot exist in our
+			// graph (NOT NULL FK); treat it as unplaceable.
+			return skipNotFound, nil
+		}
+		kind, err := st.ensureReleaseGroup(ctx, rel.ReleaseGroup.MBID)
+		if err != nil {
+			return "", err
+		}
+		if kind != skipNone {
+			return kind, nil
+		}
+		if err := st.ensureCreditArtists(ctx, rel.ArtistCredit); err != nil {
+			return "", err
 		}
 		if err := st.r.upsertRelease(ctx, rel); err != nil {
-			return err
+			return "", err
 		}
 		st.res.Releases++
 		n, err := st.r.putCredits(ctx, "release", rel.MBID, creditRows("artist-credit", rel.ArtistCredit))
 		if err != nil {
-			return err
+			return "", err
 		}
 		st.res.Credits += n
 		if err := st.linkReleaseFiles(ctx, rel.MBID); err != nil {
-			return err
+			return "", err
 		}
-		return nil
+		return skipNone, nil
 	})
 }
 
@@ -247,7 +282,7 @@ func (st *run) ensureWorks(ctx context.Context, rels []musicbrainz.Relation) err
 		if !containsMBID(st.wanted["work"], rel.Work.MBID) {
 			st.wanted["work"] = append(st.wanted["work"], rel.Work.MBID)
 		}
-		if err := st.ensureWork(ctx, rel.Work.MBID); err != nil {
+		if _, err := st.ensureWork(ctx, rel.Work.MBID); err != nil {
 			return err
 		}
 	}
@@ -266,7 +301,7 @@ func (st *run) ensureCreditArtists(ctx context.Context, credit []musicbrainz.Art
 		if !containsMBID(st.wanted["artist"], c.Artist.MBID) {
 			st.wanted["artist"] = append(st.wanted["artist"], c.Artist.MBID)
 		}
-		if err := st.ensureArtist(ctx, c.Artist.MBID); err != nil {
+		if _, err := st.ensureArtist(ctx, c.Artist.MBID); err != nil {
 			return err
 		}
 	}
@@ -365,7 +400,7 @@ func (st *run) ensureRelArtists(ctx context.Context, rels []musicbrainz.Relation
 			rel.Artist.MBID == vaArtistMBID {
 			continue
 		}
-		if err := st.ensureArtist(ctx, rel.Artist.MBID); err != nil {
+		if _, err := st.ensureArtist(ctx, rel.Artist.MBID); err != nil {
 			return err
 		}
 	}
