@@ -77,6 +77,11 @@ type Config struct {
 	// boot when no user exists (IHY_ADMIN_PASSWORD). Required for the
 	// first run; ignored afterwards.
 	AdminPassword string
+	// MBCacheDSN is the Postgres DSN of the MusicBrainz HTTP response
+	// cache (IHY_MB_CACHE_DSN, default: the app DSN). The cache is
+	// deliberately not schema: it lives outside the app database so
+	// dev resets and schema folds never re-trigger upstream fetches.
+	MBCacheDSN string
 	// MBBaseURL is the MusicBrainz WS/2 root (IHY_MB_BASE_URL,
 	// default the official server; set to a mirror's base URL).
 	MBBaseURL string
@@ -133,6 +138,11 @@ func FromEnv() (Config, error) {
 	// only applies to a mirror the user controls: setting it while
 	// pointing at the official server is a configuration error, since
 	// the official 1 req/s rule is not negotiable.
+	c.MBCacheDSN = os.Getenv("IHY_MB_CACHE_DSN")
+	if c.MBCacheDSN == "" {
+		c.MBCacheDSN = c.DSN()
+	}
+
 	c.MBBaseURL = envDefault("IHY_MB_BASE_URL", musicbrainzDefaultBaseURL)
 	if _, err := url.Parse(c.MBBaseURL); err != nil {
 		return c, fmt.Errorf("IHY_MB_BASE_URL: %v", err)

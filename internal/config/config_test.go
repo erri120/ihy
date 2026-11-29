@@ -128,6 +128,24 @@ func TestFromEnvDefaultsAndLibraries(t *testing.T) {
 	if c.TranscodeSpeculativeTTL != 24*time.Hour {
 		t.Errorf("TranscodeSpeculativeTTL = %v, want default 24h", c.TranscodeSpeculativeTTL)
 	}
+	if c.MBCacheDSN != c.DSN() {
+		t.Errorf("MBCacheDSN = %q, want the app DSN by default", c.MBCacheDSN)
+	}
+}
+
+func TestFromEnvMBCacheDSN(t *testing.T) {
+	setenv(t, "DB_HOST", "db")
+	setenv(t, "DB_DATABASE", "ihy")
+	setenv(t, "IHY_MB_CACHE_DSN", "postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	want := "postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable"
+	if c.MBCacheDSN != want {
+		t.Errorf("MBCacheDSN = %q, want %q", c.MBCacheDSN, want)
+	}
 }
 
 func TestFromEnvTranscodeSettings(t *testing.T) {

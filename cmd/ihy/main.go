@@ -46,6 +46,12 @@ func main() {
 	}
 	log.Printf("ffmpeg: %s", cfg.FFmpegPath)
 
+	// The app database is created when missing, so dev resets and
+	// first boots just work; production gets the same idempotent path.
+	if err := db.EnsureDatabase(context.Background(), cfg.DSN()); err != nil {
+		log.Fatalf("ensure database: %v", err)
+	}
+
 	schemaVersion, err := db.Migrate(cfg.DSN())
 	if err != nil {
 		log.Fatalf("migrate: %v", err)
@@ -88,6 +94,18 @@ func main() {
 	}
 	log.Printf("job runner: started (queue: exports)")
 	exportSvc := export.NewService(conn, pool, runner, exportStore)
+
+	// The MusicBrainz cache lives in its own database, outside the app
+	// schema: dev resets and schema folds never re-trigger upstream
+	// fetches (see internal/musicbrainz/cachedb.go).
+	cacheConn, err := musicbrainz.EnsureCacheDB(context.Background(), cfg.MBCacheDSN)
+	if err != nil {
+		log.Fatalf("mb cache: %v", err)
+	}
+	defer cacheConn.Close()
+	if cacheName, err := db.DatabaseName(cfg.MBCacheDSN); err == nil {
+		log.Printf("mb cache database: %s", cacheName)
+	}
 	// Bootstrap the single admin account (first boot only).
 	created, err := auth.EnsureAdminUser(context.Background(), conn, "admin", cfg.AdminPassword)
 	switch {
@@ -133,7 +151,7 @@ func main() {
 			fetcher := musicbrainz.NewClient(
 				cfg.MBBaseURL,
 				musicbrainz.UserAgent("0.0.1", musicbrainz.DefaultContactURL),
-				musicbrainz.NewCachingTransport(conn, rt))
+				musicbrainz.NewCachingTransport(cacheConn, rt))
 			res := resolver.New(conn, fetcher)
 			// Reconcile hook: after every resolve pass, active exports get a
 			// reconcile job so manifests live with the library.

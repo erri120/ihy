@@ -299,12 +299,9 @@ CREATE TABLE conflict (
     UNIQUE (file_id, kind, tag_value, mb_value)
 );
 
--- MusicBrainz HTTP response cache (1 rps upstream; rescans must be free).
-CREATE TABLE mb_cache (
-    url_hash   bytea PRIMARY KEY,
-    url        text NOT NULL,
-    body       jsonb NOT NULL,
-    fetched_at timestamptz NOT NULL
-);
+-- The MusicBrainz HTTP response cache lives OUTSIDE the app schema
+-- (its own database, bootstrapped by internal/musicbrainz with CREATE
+-- TABLE IF NOT EXISTS): it is a cache, not schema, and must survive
+-- dev resets and schema folds. See internal/musicbrainz/cachedb.go.
 
 -- Scan bookkeeping lives with the scan feature (0002+); not modeled yet.

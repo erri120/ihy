@@ -90,7 +90,7 @@ func TestMigrationsApplyOnEmptyDatabase(t *testing.T) {
 		"artist", "release_group", "release", "label", "release_label",
 		"recording", "work", "recording_work", "credit", "alias",
 		"library", "file", "track", "user", "session", "api_token",
-		"display_pref", "event", "mb_cache",
+		"display_pref", "event",
 	}
 	for _, table := range wantTables {
 		if !tableExists(dsn, table) {

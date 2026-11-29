@@ -34,11 +34,25 @@ test-e2e:
 	IHY_TEST_DSN=postgres://ihy:ihy@127.0.0.1:5433/postgres?sslmode=disable IHY_FIXTURE_DIR=$(CURDIR)/examples go test ./internal/db/ ./internal/dbtest/ ./internal/scanner/ ./internal/resolver/ ./internal/auth/ ./internal/api/ ./internal/jobs/ -count=1
 	docker compose -f docker-compose.dev.yml down
 
-# Run ihy in a dev environment: ephemeral Postgres, fixtures as
-# library. Override IHY_LIBRARIES for any read-only path.
-IHY_LIBRARIES ?= $(CURDIR)/examples
-DEV_ENV := DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=ihy DB_PASSWORD=ihy DB_DATABASE=postgres \
+# Dev database: a dedicated application database (ihy_dev) plus a
+# separate, durable MusicBrainz cache database (ihy_mb_cache) on the
+# same server. Resets drop ihy_dev only; the MB cache survives every
+# schema fold and never re-fetches known MBIDs.
+DEV_ENV := DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=ihy DB_PASSWORD=ihy DB_DATABASE=ihy_dev \
+	IHY_MB_CACHE_DSN=postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable \
 	IHY_LIBRARIES=$(IHY_LIBRARIES) IHY_MB_REPLAYS=$(CURDIR)/internal/musicbrainz/testdata/replays
+
+# Library for dev runs; override for any read-only path.
+IHY_LIBRARIES ?= $(CURDIR)/examples
+
+# Reset the dev application database for a schema fold. The MusicBrainz
+# cache database survives (see IHY_MB_CACHE_DSN); the app re-scans the
+# library from tags and re-links from cache hits with no upstream API
+# calls. Run `make dev` afterwards.
+dev-reset:
+	docker compose -f docker-compose.dev.yml up -d --wait testdb >/dev/null
+	docker compose -f docker-compose.dev.yml exec -T testdb \
+		psql -U ihy -d postgres -c "DROP DATABASE IF EXISTS ihy_dev"
 
 dev: ui
 	docker compose -f docker-compose.dev.yml up -d --wait testdb
@@ -68,20 +82,21 @@ db-ui:
 	@# "public". Creating an empty "main" schema satisfies the UI's
 	@# assumption; it holds nothing and the dev database is ephemeral.
 	@docker compose -f docker-compose.dev.yml exec -T testdb \
-		psql -U ihy -d postgres -c "CREATE SCHEMA IF NOT EXISTS main" >/dev/null
+		psql -U ihy -d ihy_dev -c "CREATE SCHEMA IF NOT EXISTS main" >/dev/null
 	@if ! curl -sf http://127.0.0.1:7731/healthz >/dev/null; then \
 		$(MAKE) build >/dev/null; \
 		nohup env DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=ihy DB_PASSWORD=ihy \
-			DB_DATABASE=postgres IHY_LIBRARIES=$(IHY_LIBRARIES) \
+			DB_DATABASE=ihy_dev IHY_MB_CACHE_DSN=postgres://ihy:ihy@127.0.0.1:5433/ihy_mb_cache?sslmode=disable \
+			IHY_LIBRARIES=$(IHY_LIBRARIES) \
 			IHY_MB_REPLAYS=$(CURDIR)/internal/musicbrainz/testdata/replays \
 			$(CURDIR)/ihy >/tmp/ihy-dev.log 2>&1 & \
 	fi
 	@until curl -sf http://127.0.0.1:7731/healthz >/dev/null; do sleep 0.5; done
-	@printf "INSTALL postgres;\nLOAD postgres;\nINSTALL json;\nLOAD json;\nATTACH 'dbname=postgres host=127.0.0.1 port=5433 user=ihy password=ihy' AS ihy (TYPE postgres, READ_ONLY);\nUSE ihy.public;\n" > $(DB_UI_INIT)
+	@printf "INSTALL postgres;\nLOAD postgres;\nINSTALL json;\nLOAD json;\nATTACH 'dbname=ihy_dev host=127.0.0.1 port=5433 user=ihy password=ihy' AS ihy (TYPE postgres, READ_ONLY);\nUSE ihy.public;\n" > $(DB_UI_INIT)
 	duckdb -init $(DB_UI_INIT) -ui
 
 # Record MusicBrainz replays from live data (fixture-driven, ~1 req/s).
 record-replays:
 	IHY_MB_RECORD=1 IHY_FIXTURE_DIR=$(CURDIR)/examples go test ./internal/musicbrainz/ -run TestRecordReplays -count=1 -v
 
-.PHONY: ui api test test-race vet fmt test-e2e dev dev-ui build db-ui record-replays
+.PHONY: ui api test test-race vet fmt test-e2e dev-reset dev dev-ui build db-ui record-replays
