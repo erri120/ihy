@@ -389,3 +389,36 @@ func TestTransientLookupDegradesGracefully(t *testing.T) {
 		t.Errorf("rest of the graph must still land: %+v", out)
 	}
 }
+
+// Upstream payloads may carry the same alias twice (same name and
+// locale, different type); one ON CONFLICT DO UPDATE statement cannot
+// affect the same row twice. putAliases must dedupe on the conflict
+// key, and the write must be idempotent across passes.
+func TestPutAliasesDedupesConflictKeys(t *testing.T) {
+	conn := setup(t)
+	r := New(conn, replayClient(t))
+	mbid := musicbrainz.MBID("83e71a21-caf7-4e48-8ff7-6512d51e88a3")
+	aliases := []musicbrainz.Alias{
+		{Name: "Dup"},
+		{Name: "Dup", Type: "search hint"}, // same key: dropped
+		{Name: "Dup", Locale: "fi"},        // distinct key: kept
+	}
+	n, err := r.putAliases(context.Background(), "artist", mbid, aliases)
+	if err != nil {
+		t.Fatalf("putAliases: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("rows = %d, want 2", n)
+	}
+	// Repeat pass: the conflict update keeps the count stable.
+	n, err = r.putAliases(context.Background(), "artist", mbid, aliases)
+	if err != nil {
+		t.Fatalf("repeat putAliases: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("repeat rows = %d, want 2", n)
+	}
+	if got := count(t, conn, `SELECT count(*) FROM alias WHERE entity_mbid = $1::uuid`, string(mbid)); got != 2 {
+		t.Errorf("alias rows in db = %d, want 2", got)
+	}
+}

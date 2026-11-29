@@ -488,11 +488,23 @@ func (r *Resolver) upsertWork(ctx context.Context, w musicbrainz.Work) error {
 // behavior; the unique index keys on coalesce(locale, ”) so
 // NULL-locale aliases dedupe like any other.
 func (r *Resolver) putAliases(ctx context.Context, entityType string, mbid musicbrainz.MBID, aliases []musicbrainz.Alias) (int, error) {
+	// Dedupe on the conflict key (name + coalesced locale): upstream
+	// payloads may carry the same alias twice (same name and locale,
+	// different type), and a single ON CONFLICT DO UPDATE statement
+	// cannot affect the same row twice. First occurrence wins; the
+	// update keeps later passes converging either way.
+	seen := map[string]bool{}
 	rows := make([]musicbrainz.Alias, 0, len(aliases))
 	for _, al := range aliases {
-		if al.Name != "" {
-			rows = append(rows, al)
+		if al.Name == "" {
+			continue
 		}
+		key := al.Name + "\x00" + al.Locale
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		rows = append(rows, al)
 	}
 	if len(rows) == 0 {
 		return 0, nil
