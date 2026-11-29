@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -649,6 +650,130 @@ func (s *Server) GetRecording(w http.ResponseWriter, r *http.Request, mbid opena
 		Credits:       credits,
 		Work:          work,
 		Streams:       &streams,
+	}
+	writeOK(w, out)
+}
+
+// --- release tracklist ---
+
+// GetRelease serves the album page: the release's metadata plus its
+// tracklist. The tracklist is file-grounded (docs/TRACKLISTS.md): the
+// resolver-rebuilt track rows, ordered by the read-side rules (discs
+// ascending, position, unpositioned last by path). Display names come
+// from the per-user display pipeline; the stream is the winning file
+// of the slot, and a contested slot is flagged for the UI.
+func (s *Server) GetRelease(w http.ResponseWriter, r *http.Request, mbid openapi_types.UUID) {
+	user, err := s.userFromCtx(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	prefs, err := s.prefsFor(r.Context(), user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var title, date string
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT title, coalesce(date, '') FROM release WHERE mbid = $1`, mbid).
+		Scan(&title, &date)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "unknown release")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT t.file_id, t.recording_mbid, t.medium_number, t.track_number,
+		       f.format, f.size_bytes, rec.title,
+		       EXISTS (SELECT 1 FROM conflict c JOIN file lf ON lf.id = c.file_id
+		               WHERE c.kind = 'track-position'
+		                 AND c.tag_value = coalesce(t.medium_number, 1)::text || '.' || t.track_number::text
+		                 AND lf.release_mbid = t.release_mbid) AS contested
+		FROM track t
+		JOIN file f ON f.id = t.file_id
+		JOIN recording rec ON rec.mbid = t.recording_mbid
+		WHERE t.release_mbid = $1
+		ORDER BY (t.track_number IS NULL), coalesce(t.medium_number, 1), t.track_number, f.path`, mbid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	// Rows arrive in the read-side order; per-medium slices preserve
+	// it, and the mediums themselves assemble in number order at the
+	// end (unpositioned rows of a disc arrive after all positioned
+	// tracks of the whole release).
+	byNumber := map[int]*gen.Medium{}
+	for rows.Next() {
+		var (
+			fileID    int64
+			recMBID   string
+			medium    sql.NullInt32
+			position  sql.NullInt32
+			format    string
+			size      int64
+			recTitle  string
+			contested bool
+		)
+		if err := rows.Scan(&fileID, &recMBID, &medium, &position, &format, &size, &recTitle, &contested); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		number := int(medium.Int32)
+		if !medium.Valid {
+			number = 1 // read-side default: a missing disc groups under medium 1
+		}
+		m, ok := byNumber[number]
+		if !ok {
+			m = &gen.Medium{Number: number, Tracks: []gen.TrackEntry{}}
+			byNumber[number] = m
+		}
+		aliases, err := s.aliasesFor(r.Context(), "recording", recMBID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		entry := gen.TrackEntry{
+			RecordingMbid: uuidOf(recMBID),
+			Name:          displayName(prefs["recording"], recTitle, aliases),
+			CanonicalName: ptr(recTitle),
+			Stream: gen.StreamSource{
+				Url:       fmt.Sprintf("/stream/files/%d", fileID),
+				Format:    format,
+				SizeBytes: &size,
+			},
+			Contested: contested,
+		}
+		if position.Valid {
+			pos := int(position.Int32)
+			entry.Position = &pos
+		}
+		m.Tracks = append(m.Tracks, entry)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	numbers := make([]int, 0, len(byNumber))
+	for n := range byNumber {
+		numbers = append(numbers, n)
+	}
+	sort.Ints(numbers)
+	mediums := make([]gen.Medium, 0, len(numbers))
+	for _, n := range numbers {
+		mediums = append(mediums, *byNumber[n])
+	}
+	out := gen.ReleaseDetail{
+		Mbid:    mbid,
+		Title:   title,
+		Date:    ptr(date),
+		Mediums: mediums,
 	}
 	writeOK(w, out)
 }

@@ -55,6 +55,8 @@ type Result struct {
 	Credits    int
 	Aliases    int
 	Conflicts  int
+	Tracks     int
+	Contests   int
 	NotFound   int // stale or missing MBIDs, skipped
 	Pruned     pruned
 }
@@ -165,6 +167,11 @@ func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
 		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
 	}
 	if err := st.persistConflicts(ctx); err != nil {
+		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
+	}
+	// Track placements: file-grounded, tags-only (docs/TRACKLISTS.md);
+	// after the conflict rebuild so track-position rows survive it.
+	if err := st.buildTracks(ctx); err != nil {
 		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
 	}
 	if err := st.buildSearchVectors(ctx); err != nil {

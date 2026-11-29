@@ -160,10 +160,21 @@ CREATE TABLE track (
     -- file removes the placement (scanner file deletions must never
     -- fail on this FK).
     file_id        bigint NOT NULL UNIQUE REFERENCES file ON DELETE CASCADE,
-    medium_number  integer NOT NULL,       -- disc
-    track_number   integer NOT NULL,
-    PRIMARY KEY (release_mbid, medium_number, track_number)
+    -- Positions come from the file's own tags (docs/TRACKLISTS.md):
+    -- a file may carry neither disc nor track number, so both are
+    -- nullable and "unknown" is stored as NULL, never a synthetic
+    -- offset. Read time groups a missing disc under medium 1 and
+    -- orders unpositioned tracks last, by file path.
+    medium_number  integer,
+    track_number   integer
 );
+-- One placement per (release, disc, track) for positioned rows; two
+-- unpositioned files on one release are legitimate and coexist. The
+-- coalesce matches the read-side default so a file with DISCNUMBER=1
+-- and one with no DISCNUMBER contest the same slot.
+CREATE UNIQUE INDEX track_slot_uniq ON track
+    (release_mbid, coalesce(medium_number, 1), track_number)
+    WHERE track_number IS NOT NULL;
 
 -- Users. Library graph above is shared; everything below is per-user.
 CREATE TABLE "user" (
@@ -282,7 +293,7 @@ CREATE TABLE conflict (
     -- deleted by the scanner at any time and must not fail on them
     -- (the resolver rebuilds the table per run anyway).
     file_id      bigint NOT NULL REFERENCES file ON DELETE CASCADE,
-    kind         text NOT NULL,        -- recording-title | artist-name | release-title | release-group-title
+    kind         text NOT NULL,        -- recording-title | artist-name | release-title | release-group-title | track-position
     tag_value    text NOT NULL,
     mb_value     text NOT NULL,
     UNIQUE (file_id, kind, tag_value, mb_value)

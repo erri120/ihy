@@ -194,6 +194,34 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /releases/{mbid}:
+    get:
+      operationId: getRelease
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        The album page: the release's own metadata and its tracklist.
+        The tracklist is file-grounded (docs/TRACKLISTS.md): only files
+        the user has, ordered by the disc/track numbers in their own
+        tags; unpositioned files come last by path. A contested slot
+        (two files claiming one position) is an anomaly and is flagged
+        on the winning entry.
+      parameters:
+        - name: mbid
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The release with its mediums and tracklist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReleaseDetail' }
+        '404':
+          description: Unknown release.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /recordings/{mbid}:
     get:
       operationId: getRecording
@@ -679,6 +707,44 @@ components:
         mbid: { type: string, format: uuid }
         name: { type: string, description: Display name }
         canonical_name: { type: string }
+    ReleaseDetail:
+      type: object
+      required: [mbid, title, mediums]
+      properties:
+        mbid: { type: string, format: uuid }
+        title: { type: string }
+        date: { type: string, description: Raw release date from MusicBrainz, e.g. 2021-11-05 }
+        mediums:
+          type: array
+          description: Discs in order; a missing DISCNUMBER groups under medium 1.
+          items: { $ref: '#/components/schemas/Medium' }
+    Medium:
+      type: object
+      required: [number, tracks]
+      properties:
+        number: { type: integer, description: 1-based disc number as tagged. }
+        tracks:
+          type: array
+          items: { $ref: '#/components/schemas/TrackEntry' }
+    TrackEntry:
+      type: object
+      required: [recording_mbid, name, stream, contested]
+      properties:
+        position:
+          type: integer
+          description: Track position as tagged; absent for unpositioned files (ordered last by path).
+        recording_mbid: { type: string, format: uuid }
+        name:
+          type: string
+          description: Display name of the recording (per-user display pipeline).
+        canonical_name: { type: string }
+        stream: { $ref: '#/components/schemas/StreamSource' }
+        contested:
+          type: boolean
+          description: >-
+            True when another file claims the same slot; the winning
+            file is served, the loser stays available as an alternate
+            source on the recording, and the conflict is recorded.
     ManifestEntry:
       type: object
       required: [file_id, source_mtime, size_bytes, sha256]
