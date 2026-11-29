@@ -448,7 +448,7 @@ func (r *Resolver) upsertRelease(ctx context.Context, rel musicbrainz.Release) e
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO release_label (release_mbid, label_mbid, catalog_number)
 			VALUES ($1, $2, $3)
-			ON CONFLICT (release_mbid, label_mbid, catalog_number) DO NOTHING`,
+			ON CONFLICT (release_mbid, label_mbid, coalesce(catalog_number, '')) DO NOTHING`,
 			rel.MBID, li.Label.MBID, nullString(li.CatalogNumber)); err != nil {
 			return err
 		}

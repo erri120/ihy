@@ -422,3 +422,58 @@ func TestPutAliasesDedupesConflictKeys(t *testing.T) {
 		t.Errorf("alias rows in db = %d, want 2", got)
 	}
 }
+
+// labellessRelease wraps a fetcher and appends a catalog-less label
+// link to one release's payload, the shape every digital release has.
+type labellessRelease struct {
+	musicbrainz.Fetcher
+	target musicbrainz.MBID
+}
+
+var _ Fetcher = (*labellessRelease)(nil)
+
+func (f *labellessRelease) Release(ctx context.Context, mbid musicbrainz.MBID) (musicbrainz.Release, error) {
+	rel, err := f.Fetcher.Release(ctx, mbid)
+	if err != nil || mbid != f.target {
+		return rel, err
+	}
+	rel.LabelInfo = append(rel.LabelInfo, musicbrainz.LabelInfo{
+		Label: &musicbrainz.LabelRef{
+			MBID: musicbrainz.MBID("00000000-0000-4000-8000-000000000001"),
+			Name: "Digital Only",
+		},
+	})
+	return rel, nil
+}
+
+// A release label without a catalog number (digital releases) must
+// link with NULL catalog_number, not violate the not-null constraint
+// a plain PK would have implied. The write is idempotent across
+// passes via the coalesced unique index.
+func TestReleaseLabelWithoutCatalogNumber(t *testing.T) {
+	conn := setup(t)
+	var target musicbrainz.MBID
+	if err := conn.QueryRow(
+		`SELECT release_mbid FROM file WHERE release_mbid IS NOT NULL LIMIT 1`,
+	).Scan(&target); err != nil {
+		t.Fatal(err)
+	}
+	newResolver := func() *Resolver {
+		return New(conn, &labellessRelease{Fetcher: replayClient(t), target: target})
+	}
+	if _, err := newResolver().Resolve(context.Background()); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got := count(t, conn, `SELECT count(*) FROM release_label
+		WHERE release_mbid = $1::uuid AND catalog_number IS NULL`, string(target)); got != 1 {
+		t.Fatalf("null-catalog label rows = %d, want 1", got)
+	}
+	// Second pass: the coalesced unique index absorbs the repeat.
+	if _, err := newResolver().Resolve(context.Background()); err != nil {
+		t.Fatalf("second resolve: %v", err)
+	}
+	if got := count(t, conn, `SELECT count(*) FROM release_label
+		WHERE release_mbid = $1::uuid AND catalog_number IS NULL`, string(target)); got != 1 {
+		t.Errorf("null-catalog label rows after repeat = %d, want 1", got)
+	}
+}

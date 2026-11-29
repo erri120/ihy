@@ -49,9 +49,13 @@ CREATE TABLE label (
 CREATE TABLE release_label (
     release_mbid   uuid NOT NULL REFERENCES release,
     label_mbid     uuid NOT NULL REFERENCES label,
-    catalog_number text,
-    PRIMARY KEY (release_mbid, label_mbid, catalog_number)
+    catalog_number text    -- nullable: digital releases have none
 );
+-- NULL catalogs must still be unique per (release, label), so the
+-- key coalesces; a plain PK would make the column implicitly NOT
+-- NULL and reject every digital release.
+CREATE UNIQUE INDEX release_label_uniq
+    ON release_label (release_mbid, label_mbid, coalesce(catalog_number, ''));
 
 CREATE TABLE recording (
     mbid                uuid PRIMARY KEY,
