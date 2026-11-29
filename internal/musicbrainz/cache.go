@@ -5,6 +5,7 @@ package musicbrainz
 import (
 	"crypto/sha1"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -31,6 +32,10 @@ func cacheKey(requestURI string) []byte {
 	return h[:]
 }
 
+// errCacheDown marks the cache database as unavailable: a systemic
+// failure the retry loop must not waste its backoff budget on.
+var errCacheDown = errors.New("mb_cache unavailable")
+
 func (t *CachingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != http.MethodGet {
 		return nil, fmt.Errorf("cache transport supports GET only, got %s", req.Method)
@@ -47,7 +52,7 @@ func (t *CachingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case err == nil:
 		return responseWithBody(req, http.StatusOK, cached), nil
 	case err != sql.ErrNoRows:
-		return nil, fmt.Errorf("read mb_cache: %w", err)
+		return nil, fmt.Errorf("%w: %v", errCacheDown, err)
 	}
 
 	resp, err := t.rt.RoundTrip(req)
@@ -61,13 +66,12 @@ func (t *CachingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err != nil {
 		return resp, err
 	}
-	_, err = t.db.ExecContext(req.Context(), `
+	if _, err := t.db.ExecContext(req.Context(), `
 		INSERT INTO mb_cache (url_hash, url, body, fetched_at)
 		VALUES ($1, $2, $3, now())
 		ON CONFLICT (url_hash) DO UPDATE SET body = EXCLUDED.body, fetched_at = now()`,
-		key, uri, raw)
-	if err != nil {
-		return resp, fmt.Errorf("write mb_cache: %w", err)
+		key, uri, raw); err != nil {
+		return resp, fmt.Errorf("%w: %v", errCacheDown, err)
 	}
 	return resp, nil
 }

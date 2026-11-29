@@ -4,6 +4,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,8 +15,9 @@ import (
 // order: recordings and works first (their relationships reveal
 // additional artists that only exist inside payloads, e.g. performers
 // tagged without IDs), then artists, then release-groups and
-// releases, then all credits. A stale MBID (ErrNotFound) is skipped
-// and counted; anything else aborts the run.
+// releases, then all credits. A stale MBID (ErrNotFound) or an
+// upstream blip (ErrTransient, after the client's retries) is skipped
+// and counted; only systemic errors abort the run.
 func (st *run) fetch(ctx context.Context) error {
 	var recordings []musicbrainz.Recording
 	var works []musicbrainz.Work
@@ -28,6 +30,15 @@ func (st *run) fetch(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			if errors.Is(err, musicbrainz.ErrTransient) {
+				st.res.Transient++
+				st.markDone()
+				continue
+			}
 			return fmt.Errorf("recording %s: %w", m, err)
 		}
 		st.markDone()
@@ -43,6 +54,15 @@ func (st *run) fetch(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			if errors.Is(err, musicbrainz.ErrTransient) {
+				st.res.Transient++
+				st.markDone()
+				continue
+			}
 			return fmt.Errorf("work %s: %w", m, err)
 		}
 		st.markDone()
@@ -57,6 +77,15 @@ func (st *run) fetch(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			if errors.Is(err, musicbrainz.ErrTransient) {
+				st.res.Transient++
+				st.markDone()
+				continue
+			}
 			return fmt.Errorf("artist %s: %w", m, err)
 		}
 		st.markDone()
@@ -78,6 +107,15 @@ func (st *run) fetch(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			if errors.Is(err, musicbrainz.ErrTransient) {
+				st.res.Transient++
+				st.markDone()
+				continue
+			}
 			return fmt.Errorf("release-group %s: %w", m, err)
 		}
 		st.markDone()
@@ -104,6 +142,15 @@ func (st *run) fetch(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
+			// A transient upstream failure after retries skips
+			// this lookup: the pass degrades gracefully, the
+			// entity lands on a later pass (failures are never
+			// cached). Systemic errors still abort.
+			if errors.Is(err, musicbrainz.ErrTransient) {
+				st.res.Transient++
+				st.markDone()
+				continue
+			}
 			return fmt.Errorf("release %s: %w", m, err)
 		}
 		st.markDone()

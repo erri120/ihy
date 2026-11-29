@@ -7,6 +7,7 @@ package musicbrainz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,35 @@ type Client struct {
 	base string
 	ua   string
 	http *http.Client
+	// backoff computes the wait before retry attempt n (1-based);
+	// tests zero it out. Nil means the exponential default.
+	backoff func(attempt int) time.Duration
+}
+
+// Retry policy for transient failures: five attempts, exponential
+// backoff capped at 32s (worst case about a minute per lookup, each
+// attempt still paced by the rate limiter underneath). MusicBrainz's
+// periodic overload windows are short; riding them out costs nothing
+// at 1 req/s, while failing the lookup would abort or degrade the
+// whole resolve pass.
+const (
+	maxAttempts = 5
+	backoffBase = 2 * time.Second
+	backoffCap  = 32 * time.Second
+)
+
+// ErrTransient marks upstream failures worth retrying: 5xx responses
+// and network errors. The resolver skips and counts these instead of
+// aborting the pass; the next pass re-fetches them (failed lookups
+// are never cached).
+var ErrTransient = errors.New("musicbrainz: transient upstream failure")
+
+func defaultBackoff(attempt int) time.Duration {
+	d := backoffBase << (attempt - 1)
+	if d > backoffCap {
+		return backoffCap
+	}
+	return d
 }
 
 // NewClient builds a client. transport may be nil (default transport)
@@ -69,30 +99,49 @@ func UserAgent(version, contact string) string {
 var ErrNotFound = fmt.Errorf("musicbrainz: entity not found")
 
 // get fetches a path (starting with /ws/2/) and returns the raw body.
-// Rate limiting lives in the transport chain (LiveTransport), so
-// offline replay traffic is never paced.
+// Transient failures (5xx, network errors) retry with exponential
+// backoff, each attempt bounded by requestTimeout, so a hung upstream
+// connection cannot stall the resolver. ErrNotFound and caller
+// cancellation return immediately; other errors (e.g. the cache
+// database being down) are systemic and never retried. Rate limiting
+// lives in the transport chain (LiveTransport), so offline replay
+// traffic is never paced.
 func (c *Client) get(ctx context.Context, path string) (json.RawMessage, error) {
 	url := c.base + path
-	var body json.RawMessage
-	var err error
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt > 0 {
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			wait := defaultBackoff(attempt - 1)
+			if c.backoff != nil {
+				wait = c.backoff(attempt - 1)
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(time.Duration(attempt*attempt) * time.Second):
+			case <-time.After(wait):
 			}
 		}
-		body, err = c.attempt(ctx, url)
-		if err == nil || err == ErrNotFound {
+		body, err := c.attempt(ctx, url)
+		if err == nil || errors.Is(err, ErrNotFound) {
 			return body, err
 		}
+		lastErr = err
+		if !errors.Is(err, ErrTransient) {
+			return nil, err
+		}
 	}
-	return nil, err
+	return nil, lastErr
 }
 
+// requestTimeout bounds one attempt: MusicBrainz under overload
+// sometimes accepts connections and never answers; without this the
+// resolver would hang forever on a single lookup.
+const requestTimeout = 30 * time.Second
+
 func (c *Client) attempt(ctx context.Context, url string) (json.RawMessage, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	attemptCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -101,12 +150,19 @@ func (c *Client) attempt(ctx context.Context, url string) (json.RawMessage, erro
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		// Systemic failures (cache DB down) surface as-is; caller
+		// cancellation is systemic too. Everything else with a
+		// live parent (network error, per-attempt timeout) is
+		// transient.
+		if errors.Is(err, errCacheDown) || ctx.Err() != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s: %v", ErrTransient, url, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s: %v", ErrTransient, url, err)
 	}
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
@@ -114,7 +170,7 @@ func (c *Client) attempt(ctx context.Context, url string) (json.RawMessage, erro
 	case resp.StatusCode == http.StatusOK:
 		return raw, nil
 	case resp.StatusCode >= 500:
-		return nil, fmt.Errorf("musicbrainz: %s %s (transient)", resp.Status, url)
+		return nil, fmt.Errorf("%w: %s %s", ErrTransient, resp.Status, url)
 	default:
 		return nil, fmt.Errorf("musicbrainz: %s %s", resp.Status, url)
 	}

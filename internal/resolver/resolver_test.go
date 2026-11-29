@@ -9,6 +9,7 @@ package resolver
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -63,6 +64,17 @@ func setup(t *testing.T) *sql.DB {
 		t.Fatalf("resolve produced an empty graph: %+v", out)
 	}
 	return conn
+}
+
+// replayClient builds the real client over the recorded fixture
+// corpus, the same way the harness does.
+func replayClient(t *testing.T) *musicbrainz.Client {
+	t.Helper()
+	rt, err := musicbrainz.NewReplayTransport(filepath.Join("..", "musicbrainz", "testdata", "replays"))
+	if err != nil {
+		t.Fatalf("open replays: %v", err)
+	}
+	return musicbrainz.NewClient(musicbrainz.DefaultBaseURL, "test", rt)
 }
 
 func count(t *testing.T, db *sql.DB, query string, args ...any) int {
@@ -310,5 +322,70 @@ func TestPruneIsIdempotent(t *testing.T) {
 	p := out.Pruned
 	if p.Releases+p.Recordings+p.Groups+p.Works+p.Artists != 0 {
 		t.Errorf("second resolve pruned %+v over an intact library", p)
+	}
+}
+
+// flakyFetcher wraps a real fetcher and fails one MBID with a
+// transient error, as the live client does after exhausting retries
+// against a 503ing MusicBrainz.
+type flakyFetcher struct {
+	musicbrainz.Fetcher
+	fail  musicbrainz.MBID
+	calls chan musicbrainz.MBID
+}
+
+var _ Fetcher = (*flakyFetcher)(nil)
+
+func (f *flakyFetcher) Recording(ctx context.Context, mbid musicbrainz.MBID) (musicbrainz.Recording, error) {
+	if mbid == f.fail {
+		f.calls <- mbid
+		return musicbrainz.Recording{}, fmt.Errorf("%w: 503 Service Unavailable (test)", musicbrainz.ErrTransient)
+	}
+	return f.Fetcher.Recording(ctx, mbid)
+}
+
+// A transient upstream failure skips the lookup and degrades the pass
+// instead of aborting it: the rest of the graph still lands, the
+// skipped entity is counted, and the run reports success (the next
+// pass re-fetches it, since failures are never cached).
+func TestTransientLookupDegradesGracefully(t *testing.T) {
+	conn := setup(t)
+
+	// A control run first: full graph over the replay corpus, so the
+	// degraded run can be compared against it.
+	want, err := New(conn, replayClient(t)).Resolve(context.Background())
+	if err != nil {
+		t.Fatalf("control resolve: %v", err)
+	}
+
+	// Pick the first recording MBID the files reference and make it
+	// fail. The wrapper delegates everything else to the real client.
+	var victim musicbrainz.MBID
+	if err := conn.QueryRow(
+		`SELECT recording_mbid FROM file WHERE recording_mbid IS NOT NULL LIMIT 1`,
+	).Scan(&victim); err != nil {
+		t.Fatal(err)
+	}
+	calls := make(chan musicbrainz.MBID, 1)
+	flaky := &flakyFetcher{
+		Fetcher: replayClient(t),
+		fail:    victim,
+		calls:   calls,
+	}
+	out, err := New(conn, flaky).Resolve(context.Background())
+	if err != nil {
+		t.Fatalf("resolve must degrade, not abort: %v", err)
+	}
+	if out.Transient != 1 {
+		t.Errorf("Transient = %d, want 1", out.Transient)
+	}
+	if got := <-calls; got != victim {
+		t.Errorf("failing lookup = %s, want %s", got, victim)
+	}
+	if out.Recordings != want.Recordings-1 {
+		t.Errorf("Recordings = %d, want %d (one short)", out.Recordings, want.Recordings-1)
+	}
+	if out.Artists == 0 || out.Works == 0 {
+		t.Errorf("rest of the graph must still land: %+v", out)
 	}
 }
