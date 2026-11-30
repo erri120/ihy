@@ -5,3 +5,4 @@ examples/
 /data/
 
 **/*_templ.go
+gen.go

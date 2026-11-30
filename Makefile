@@ -68,7 +68,9 @@ dev-ui: ui
 	trap 'kill $$templpid' EXIT; \
 	$(DEV_ENV) IHY_UI_DEV=1 IHY_UI_STATIC_DIR=$(CURDIR)/internal/webui/static go tool air -c .air.toml
 
-build: ui
+# Generate before building: templ output and the oapi-codegen server
+# interface are both generated, not committed.
+build: ui api
 	CGO_ENABLED=0 go build -o ihy ./cmd/ihy
 
 # Open the DuckDB UI against the dev database. Starts the dev stack if
