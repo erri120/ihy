@@ -57,6 +57,32 @@ CREATE TABLE release_label (
 CREATE UNIQUE INDEX release_label_uniq
     ON release_label (release_mbid, label_mbid, coalesce(catalog_number, ''));
 
+-- Artwork: content-addressed derived thumbnails only. The identity is
+-- the sha256 of the extracted full-size bytes; full-size data is never
+-- persisted (the artwork store keeps derived images only, per the
+-- deployment's artwork mount). Derived files live in IHY_ARTWORK_DIR
+-- named by sha256; this row records the facts the serving endpoint
+-- needs. width/height/max_px describe the largest derived rung.
+CREATE TABLE artwork (
+    sha256  text PRIMARY KEY,
+    format  text NOT NULL,           -- jpeg: all derived output
+    width   integer NOT NULL,
+    height  integer NOT NULL,
+    bytes   integer NOT NULL,
+    max_px  integer NOT NULL
+);
+
+-- The album cover pick, resolver-owned and rebuilt per resolve pass.
+-- Folder art wins when present (Picard's workflow: cover.jpg is the
+-- canonical front); otherwise the most common embedded picture among
+-- the release's files. A release with neither has no row: absence is
+-- legitimate and renders the designed placeholder.
+CREATE TABLE release_artwork (
+    release_mbid uuid PRIMARY KEY REFERENCES release ON DELETE CASCADE,
+    artwork_sha  text NOT NULL REFERENCES artwork,
+    source       text NOT NULL       -- folder | embedded
+);
+
 CREATE TABLE recording (
     mbid                uuid PRIMARY KEY,
     title               text NOT NULL,
@@ -150,11 +176,27 @@ CREATE TABLE file (
     format         text NOT NULL,          -- flac | mp3 | ...
     release_mbid   uuid REFERENCES release,
     recording_mbid uuid REFERENCES recording,
+    -- Embedded front picture, per-file evidence (the album pick lives
+    -- in release_artwork). NULL is legitimate: no picture in the file.
+    artwork_sha    text REFERENCES artwork,
     -- Raw tag evidence from the scanner: the complete tag map with
     -- multi-valued tags as JSON arrays. Evidence, not truth: the
     -- resolver links files into the graph from MBIDs, the raw map
     -- stays for conflict reporting and debugging.
     tags           jsonb NOT NULL DEFAULT '{}'
+);
+
+-- Folder art per directory: the scanner's front pick among the
+-- directory's Picard-style images (cover/folder/albumart names, exact
+-- regex in the scanner), kept only for directories that contain audio.
+-- The resolver consults the immediate and parent directory of a
+-- release's files when picking release_artwork.
+CREATE TABLE folder_art (
+    library_id  bigint NOT NULL REFERENCES library ON DELETE CASCADE,
+    dir_path    text NOT NULL,       -- relative to library root
+    artwork_sha text NOT NULL REFERENCES artwork,
+    mtime       timestamptz NOT NULL,
+    PRIMARY KEY (library_id, dir_path)
 );
 
 CREATE TABLE track (
@@ -262,6 +304,18 @@ CREATE TABLE export_file (
     UNIQUE (export_id, file_id)
 );
 CREATE INDEX export_file_output_key_idx ON export_file (output_key);
+
+-- Artwork manifest rows for offline exports: offline clients get the
+-- small and medium thumbnails in the bundle instead of fetching them
+-- on the go. Derived files are content-addressed in the artwork store,
+-- so the export worker copies, never transcodes; the reference sweep
+-- keeps a sha alive while any export row references it.
+CREATE TABLE export_artwork (
+    export_id   bigint NOT NULL REFERENCES offline_export ON DELETE CASCADE,
+    artwork_sha text NOT NULL REFERENCES artwork,
+    token       text NOT NULL,       -- small | medium
+    UNIQUE (export_id, artwork_sha, token)
+);
 
 -- Display-name preferences: ordered locale chain per entity type +
 -- name-history policy for artists (current | at_release | pinned).

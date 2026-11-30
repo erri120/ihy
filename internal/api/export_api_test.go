@@ -5,6 +5,7 @@ package api
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,7 +47,7 @@ func waitPass(t *testing.T, events <-chan *river.Event, exportID int64) {
 }
 
 func TestOfflineExportLifecycle(t *testing.T) {
-	srv, _, runner := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), Encoder: &fakeAPIEncoder{}})
+	srv, _, runner := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), Encoder: &fakeAPIEncoder{}})
 	cookie := login(t, srv, "admin", "hunter2!")
 
 	// Subscribe before creating so the completion event cannot be
@@ -161,7 +162,7 @@ func expID(n int64) string {
 }
 
 func TestOfflineExportOwnership(t *testing.T) {
-	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), Encoder: &fakeAPIEncoder{}})
+	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), Encoder: &fakeAPIEncoder{}})
 	admin := login(t, srv, "admin", "hunter2!")
 
 	// A second, non-admin user.
@@ -222,7 +223,7 @@ func TestOfflineExportOwnership(t *testing.T) {
 }
 
 func TestOfflineExportValidation(t *testing.T) {
-	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), Encoder: &fakeAPIEncoder{}})
+	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), Encoder: &fakeAPIEncoder{}})
 	cookie := login(t, srv, "admin", "hunter2!")
 
 	cases := []struct {

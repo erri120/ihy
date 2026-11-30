@@ -5,12 +5,13 @@ package api
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestReleaseEndpoint(t *testing.T) {
-	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), Encoder: &fakeAPIEncoder{}})
+	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), Encoder: &fakeAPIEncoder{}})
 	cookie := login(t, srv, "admin", "hunter2!")
 
 	// A release with resolved files (the fixtures are Picard-tagged,

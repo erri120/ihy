@@ -222,6 +222,37 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /artwork/{sha}/{token}:
+    get:
+      operationId: getArtwork
+      tags: [library]
+      security: [{ sessionOrToken: [] }]
+      description: >-
+        A derived cover thumbnail, content-addressed by the sha256 of
+        the extracted full-size picture. Sha-keyed responses are
+        immutable; send If-None-Match against the ETag. The token names
+        a derived size (small 250px, medium 500px, large 1000px),
+        never a pixel value; a token above the source's own dimensions
+        serves the largest available size (artwork is never upscaled).
+      parameters:
+        - name: sha
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, enum: [small, medium, large] }
+      responses:
+        '200':
+          description: The derived cover JPEG.
+          content:
+            image/jpeg: {}
+        '404':
+          description: Unknown sha, or the derived file is missing from the store.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /recordings/{mbid}:
     get:
       operationId: getRecording
@@ -707,6 +738,18 @@ components:
         mbid: { type: string, format: uuid }
         name: { type: string, description: Display name }
         canonical_name: { type: string }
+    Artwork:
+      type: object
+      description: >-
+        The album cover of a release (or of a release-group, picked
+        from its releases). The URLs are relative paths under
+        /artwork; the sha doubles as the ETag.
+      required: [sha, small, medium, large]
+      properties:
+        sha: { type: string, description: Content sha256 of the extracted picture }
+        small: { type: string, description: URL of the small (250px) derived cover }
+        medium: { type: string, description: URL of the medium (500px) derived cover }
+        large: { type: string, description: URL of the large (1000px) derived cover }
     ReleaseDetail:
       type: object
       required: [mbid, title, mediums]
@@ -714,6 +757,7 @@ components:
         mbid: { type: string, format: uuid }
         title: { type: string }
         date: { type: string, description: Raw release date from MusicBrainz, e.g. 2021-11-05 }
+        artwork: { $ref: '#/components/schemas/Artwork' }
         mediums:
           type: array
           description: Discs in order; a missing DISCNUMBER groups under medium 1.
@@ -864,6 +908,7 @@ components:
         name: { type: string, description: Display name }
         canonical_name: { type: string }
         first_release_date: { type: string }
+        artwork: { $ref: '#/components/schemas/Artwork' }
         relationship:
           type: string
           enum: [primary, featured]
@@ -885,6 +930,7 @@ components:
           type: array
           items: { type: string }
         first_release_date: { type: string }
+        artwork: { $ref: '#/components/schemas/Artwork' }
         primary_artists:
           type: array
           items: { $ref: '#/components/schemas/NamedRef' }

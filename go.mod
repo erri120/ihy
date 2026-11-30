@@ -14,6 +14,7 @@ require (
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.51.2
 	go.senan.xyz/taglib v0.0.0-00010101000000-000000000000
 	golang.org/x/crypto v0.59.0
+	golang.org/x/image v0.43.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 )

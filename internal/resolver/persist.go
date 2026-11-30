@@ -740,6 +740,66 @@ func (st *run) linkFiles(ctx context.Context, files []fileTags) error {
 	return nil
 }
 
+// buildReleaseArtwork rebuilds the album cover picks set-based over
+// every file-backed release: folder art wins when the release's files'
+// directory (or its parent, for multi-disc sets) has a folder_art row,
+// otherwise the most common embedded picture among the files. Ties
+// break deterministically (nearest directory, then path; most files,
+// then lexicographic sha). Absence is legitimate: a release with
+// neither source gets no row and renders the designed placeholder.
+func (st *run) buildReleaseArtwork(ctx context.Context) error {
+	_, err := st.r.db.ExecContext(ctx, `DELETE FROM release_artwork`)
+	if err != nil {
+		return err
+	}
+	res, err := st.r.db.ExecContext(ctx, `
+		WITH fdirs AS (
+			SELECT f.release_mbid, f.library_id,
+			       CASE WHEN f.path ~ '/' THEN regexp_replace(f.path, '/[^/]*$', '') ELSE '.' END AS dir,
+			       CASE WHEN f.path ~ '/'
+			                 AND regexp_replace(f.path, '/[^/]*$', '') ~ '/'
+			            THEN regexp_replace(regexp_replace(f.path, '/[^/]*$', ''), '/[^/]*$', '')
+			            ELSE '.' END AS pdir
+			FROM file f
+			WHERE f.release_mbid IS NOT NULL
+		),
+		folder_pick AS (
+			SELECT DISTINCT ON (release_mbid) release_mbid, artwork_sha
+			FROM (
+				SELECT DISTINCT fd.release_mbid, fa.artwork_sha, fa.dir_path,
+				       CASE WHEN fa.dir_path = fd.dir THEN 0 ELSE 1 END AS rank
+				FROM fdirs fd
+				JOIN folder_art fa
+				  ON fa.library_id = fd.library_id
+				 AND fa.dir_path IN (fd.dir, fd.pdir)
+			) c
+			ORDER BY release_mbid, rank, dir_path
+		),
+		embedded_pick AS (
+			SELECT DISTINCT ON (release_mbid) release_mbid, artwork_sha
+			FROM (
+				SELECT f.release_mbid, f.artwork_sha, count(*) AS n
+				FROM file f
+				WHERE f.release_mbid IS NOT NULL AND f.artwork_sha IS NOT NULL
+				GROUP BY f.release_mbid, f.artwork_sha
+			) counts
+			ORDER BY release_mbid, n DESC, artwork_sha
+		)
+		INSERT INTO release_artwork (release_mbid, artwork_sha, source)
+		SELECT COALESCE(fp.release_mbid, ep.release_mbid),
+		       COALESCE(fp.artwork_sha, ep.artwork_sha),
+		       CASE WHEN fp.release_mbid IS NOT NULL THEN 'folder' ELSE 'embedded' END
+		FROM folder_pick fp
+		FULL JOIN embedded_pick ep ON ep.release_mbid = fp.release_mbid
+		ON CONFLICT (release_mbid) DO NOTHING`)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	st.res.Artwork = int(n)
+	return nil
+}
+
 // persistConflicts rebuilds the conflict table for the run in one
 // pass: tag values are compared against canonical MusicBrainz names
 // set-based, per kind (MB wins; tag values are display choices, not

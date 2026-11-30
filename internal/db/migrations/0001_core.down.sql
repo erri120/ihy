@@ -1,3 +1,6 @@
+DROP TABLE IF EXISTS export_artwork;
+DROP TABLE IF EXISTS folder_art;
+DROP TABLE IF EXISTS release_artwork;
 DROP TABLE IF EXISTS event;
 DROP TABLE IF EXISTS display_pref;
 DROP TABLE IF EXISTS export_file;
@@ -9,6 +12,9 @@ DROP TABLE IF EXISTS "user";
 DROP TABLE IF EXISTS conflict;
 DROP TABLE IF EXISTS track;
 DROP TABLE IF EXISTS file;
+-- artwork after its referencing rows (file.artwork_sha, folder_art,
+-- release_artwork, export_artwork) are gone.
+DROP TABLE IF EXISTS artwork;
 DROP TABLE IF EXISTS library;
 DROP TABLE IF EXISTS alias;
 DROP TABLE IF EXISTS credit;

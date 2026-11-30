@@ -18,6 +18,7 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"ihy/internal/api/gen"
+	"ihy/internal/artwork"
 	"ihy/internal/auth"
 	"ihy/internal/display"
 	"ihy/internal/export"
@@ -35,6 +36,7 @@ type Server struct {
 	stream    *stream.Service
 	transcode *transcode.Service
 	export    *export.Service
+	artwork   *artwork.Store
 }
 
 // Options configures the API server beyond the database.
@@ -48,6 +50,8 @@ type Options struct {
 	Encoder transcode.Encoder
 	// Export serves the offline-export endpoints; nil disables them.
 	Export *export.Service
+	// ArtworkDir is the content-addressed derived-thumbnail store.
+	ArtworkDir string
 }
 
 func NewServer(db *sql.DB, opts Options) (*Server, error) {
@@ -59,7 +63,11 @@ func NewServer(db *sql.DB, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{db: db, auth: NewAuth(db), stream: stream.NewService(db), transcode: svc, export: opts.Export}, nil
+	art, err := artwork.NewStore(opts.ArtworkDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{db: db, auth: NewAuth(db), stream: stream.NewService(db), transcode: svc, export: opts.Export, artwork: art}, nil
 }
 
 // ptr and uuidOf adapt strings to the generated optional/UUID types.
@@ -396,12 +404,14 @@ func (s *Server) GetArtist(w http.ResponseWriter, r *http.Request, mbid openapi_
 		if primary[a.mbid] {
 			rel = "primary"
 		}
+		art, _ := s.groupArtwork(r.Context(), a.mbid)
 		appearance := gen.AlbumAppearance{
 			Mbid:             uuidOf(a.mbid),
 			Name:             name,
 			CanonicalName:    ptr(a.title),
 			FirstReleaseDate: ptr(a.date),
 			Relationship:     gen.AlbumAppearanceRelationship(rel),
+			Artwork:          art,
 		}
 		if rel == "featured" {
 			appearance.FeaturedTracks = intPtr(a.featuredTracks)
@@ -446,6 +456,11 @@ func (s *Server) GetReleaseGroup(w http.ResponseWriter, r *http.Request, mbid op
 		return
 	}
 	aliases, err := s.aliasesFor(r.Context(), "release_group", mbid.String())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	art, err := s.groupArtwork(r.Context(), mbid.String())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -500,6 +515,7 @@ func (s *Server) GetReleaseGroup(w http.ResponseWriter, r *http.Request, mbid op
 		PrimaryType:      ptr(primaryType),
 		SecondaryTypes:   &secondary,
 		FirstReleaseDate: ptr(firstRelease),
+		Artwork:          art,
 		PrimaryArtists:   primaryArtists,
 		Releases:         releases,
 	})
@@ -686,6 +702,11 @@ func (s *Server) GetRelease(w http.ResponseWriter, r *http.Request, mbid openapi
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	art, err := s.releaseArtwork(r.Context(), mbid.String())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 
 	rows, err := s.db.QueryContext(r.Context(), `
 		SELECT t.file_id, t.recording_mbid, t.medium_number, t.track_number,
@@ -773,9 +794,99 @@ func (s *Server) GetRelease(w http.ResponseWriter, r *http.Request, mbid openapi
 		Mbid:    mbid,
 		Title:   title,
 		Date:    ptr(date),
+		Artwork: art,
 		Mediums: mediums,
 	}
 	writeOK(w, out)
+}
+
+// --- artwork ---
+
+// artworkPayload builds the generated Artwork URLs for one sha.
+func artworkPayload(sha string) *gen.Artwork {
+	if sha == "" {
+		return nil
+	}
+	return &gen.Artwork{
+		Sha:    sha,
+		Small:  "/artwork/" + sha + "/" + string(artwork.Small),
+		Medium: "/artwork/" + sha + "/" + string(artwork.Medium),
+		Large:  "/artwork/" + sha + "/" + string(artwork.Large),
+	}
+}
+
+// releaseArtwork loads the album cover pick of one release.
+func (s *Server) releaseArtwork(ctx context.Context, releaseMBID string) (*gen.Artwork, error) {
+	var sha string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT artwork_sha FROM release_artwork WHERE release_mbid = $1`, releaseMBID).Scan(&sha)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return artworkPayload(sha), nil
+}
+
+// groupArtwork picks the cover of a release-group among its releases'
+// artwork: latest release date, tie-break lexicographic MBID.
+func (s *Server) groupArtwork(ctx context.Context, groupMBID string) (*gen.Artwork, error) {
+	var sha string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT ra.artwork_sha FROM release rel
+		JOIN release_artwork ra ON ra.release_mbid = rel.mbid
+		WHERE rel.release_group_mbid = $1
+		ORDER BY rel.date DESC NULLS LAST, rel.mbid
+		LIMIT 1`, groupMBID).Scan(&sha)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return artworkPayload(sha), nil
+}
+
+// GetArtwork serves one derived cover thumbnail, content-addressed by
+// the sha256 of the extracted full-size picture. Responses are
+// immutable: the ETag is sha + served token, and http.ServeContent
+// handles If-None-Match, Range and HEAD from there.
+func (s *Server) GetArtwork(w http.ResponseWriter, r *http.Request, sha string, token gen.GetArtworkParamsToken) {
+	if _, err := s.userFromCtx(r.Context()); err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if !artwork.IsSHA256(sha) || !token.Valid() {
+		writeErr(w, http.StatusNotFound, "unknown artwork")
+		return
+	}
+	var maxPx int
+	err := s.db.QueryRowContext(r.Context(),
+		`SELECT max_px FROM artwork WHERE sha256 = $1`, sha).Scan(&maxPx)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "unknown artwork")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	serve := artwork.Clamp(artwork.Token(token), maxPx)
+	f, err := os.Open(s.artwork.Path(sha, serve))
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusNotFound, "artwork missing from store")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%s"`, sha, serve))
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
 // --- streaming ---

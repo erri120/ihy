@@ -14,6 +14,7 @@ import (
 
 	"github.com/riverqueue/river"
 
+	"ihy/internal/artwork"
 	"ihy/internal/stream"
 	"ihy/internal/transcode"
 )
@@ -118,6 +119,12 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[ExportArgs]) error {
 		}
 	}
 
+	// Artwork manifest rows: the bundle's covers, content-addressed
+	// like the rest of the store. Cheap (no transcode), so a failure
+	// here is a pass failure like any other.
+	if err := w.syncArtwork(ctx, job.Args.ExportID, scopeType, scopeMBIDArg); err != nil {
+		return fmt.Errorf("export %d: %w", job.Args.ExportID, err)
+	}
 	if _, err := w.db.ExecContext(ctx,
 		`UPDATE offline_export SET status = 'ready', error = '', updated_at = now() WHERE id = $1`,
 		job.Args.ExportID); err != nil {
@@ -237,6 +244,82 @@ func (w *Worker) markDone(ctx context.Context, exportID, fileID int64, key, out 
 		return err
 	}
 	return nil
+}
+
+// syncArtwork reconciles the export's artwork manifest rows: every
+// release in scope contributes its album cover in the bundle sizes
+// (artwork.Bundle: small, medium). Content-addressed like the rest of
+// the store: no transcode, manifest rows only, bytes served from the
+// artwork endpoint during sync. Rows are rebuilt per pass, so scope
+// changes reconcile like the file rows do.
+func (w *Worker) syncArtwork(ctx context.Context, exportID int64, scopeType string, scopeMBID any) error {
+	releases, err := w.scopeReleases(ctx, scopeType, scopeMBID)
+	if err != nil {
+		return fmt.Errorf("artwork scope: %w", err)
+	}
+	tokens := make([]string, 0, len(artwork.Bundle))
+	for _, t := range artwork.Bundle {
+		tokens = append(tokens, string(t))
+	}
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM export_artwork WHERE export_id = $1`, exportID); err != nil {
+		return err
+	}
+	if len(releases) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO export_artwork (export_id, artwork_sha, token)
+			SELECT $1, ra.artwork_sha, t.token
+			FROM release rel
+			JOIN release_artwork ra ON ra.release_mbid = rel.mbid
+			CROSS JOIN unnest($2::text[]) AS t(token)
+			WHERE rel.mbid = ANY($3::uuid[])
+			ON CONFLICT DO NOTHING`, exportID, tokens, releases); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// scopeReleases lists the distinct release MBIDs in scope (the
+// bundle's artwork is per release); standalone files contribute none.
+func (w *Worker) scopeReleases(ctx context.Context, scopeType string, scopeMBID any) ([]string, error) {
+	var query string
+	var args []any
+	switch scopeType {
+	case "all":
+		query = `SELECT DISTINCT release_mbid::text FROM file WHERE release_mbid IS NOT NULL`
+	case "release":
+		query, args = `SELECT mbid::text FROM release WHERE mbid = $1`, []any{scopeMBID}
+	case "release_group":
+		query, args = `SELECT DISTINCT f.release_mbid::text FROM file f
+			JOIN release r ON r.mbid = f.release_mbid
+			WHERE r.release_group_mbid = $1`, []any{scopeMBID}
+	case "artist":
+		query, args = `SELECT DISTINCT f.release_mbid::text FROM file f
+			JOIN credit c ON c.subject_type = 'recording' AND c.subject_mbid = f.recording_mbid
+			WHERE c.artist_mbid = $1 AND f.release_mbid IS NOT NULL`, []any{scopeMBID}
+	default:
+		return nil, fmt.Errorf("unknown scope type %q", scopeType)
+	}
+	rows, err := w.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var mbid string
+		if err := rows.Scan(&mbid); err != nil {
+			return nil, err
+		}
+		out = append(out, mbid)
+	}
+	return out, rows.Err()
 }
 
 // scopeFiles lists the file ids in scope. Unknown scope types are a

@@ -17,6 +17,7 @@ import (
 
 	"github.com/a-h/templ"
 
+	"ihy/internal/artwork"
 	"ihy/internal/auth"
 	"ihy/internal/display"
 )
@@ -72,6 +73,11 @@ func (r SearchResultVM) Href() string {
 type AlbumVM struct {
 	Mbid, Name, FirstReleaseDate, Relationship string
 	FeaturedTracks                             int
+	// Artwork is the album cover (the release-group's pick, medium
+	// size); ArtworkSrcset carries the responsive variants for the
+	// full-width album card. Empty renders the designed placeholder.
+	Artwork       string
+	ArtworkSrcset string
 }
 
 func (a AlbumVM) Href() string {
@@ -160,6 +166,42 @@ func playURL(recordingMbid string) string {
 // cards): the same accepted-intent contract as rows.
 func playAlbumURL(rgMbid string) string {
 	return "/ui/play?release-group=" + url.PathEscape(rgMbid)
+}
+
+// artworkURL is the relative artwork URL for one sha and token.
+func artworkURL(sha, token string) string {
+	return "/artwork/" + sha + "/" + token
+}
+
+// groupArtworkPicks loads the album cover pick per release-group:
+// latest release date wins, tie-break lexicographic MBID (the same
+// rule the JSON API applies). One set-based query for the whole page.
+func (s *Server) groupArtworkPicks(ctx context.Context, mbids []string) (map[string]string, error) {
+	out := map[string]string{}
+	if len(mbids) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		WITH picks AS (
+			SELECT rel.release_group_mbid, ra.artwork_sha,
+			       row_number() OVER (PARTITION BY rel.release_group_mbid
+				                      ORDER BY rel.date DESC NULLS LAST, rel.mbid) AS rn
+			FROM release rel
+			JOIN release_artwork ra ON ra.release_mbid = rel.mbid
+			WHERE rel.release_group_mbid = ANY($1::uuid[])
+		) SELECT release_group_mbid, artwork_sha FROM picks WHERE rn = 1`, mbids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rg, sha string
+		if err := rows.Scan(&rg, &sha); err != nil {
+			return nil, err
+		}
+		out[rg] = sha
+	}
+	return out, rows.Err()
 }
 
 // artistTabs builds the tab list with the active state.
@@ -719,9 +761,6 @@ func (s *Server) artistVM(ctx context.Context, mbid string, user auth.User, t *T
 
 	// Albums: primary release-group credits, then featured-on (the
 	// artist appears only on tracks of that release group).
-	type album struct {
-		mbid, title, date string
-	}
 	primary := map[string]bool{}
 	var albums []album
 	rows, err := s.db.QueryContext(ctx, `
@@ -767,6 +806,10 @@ func (s *Server) artistVM(ctx context.Context, mbid string, user auth.User, t *T
 	}
 	rows.Close()
 
+	groupArt, err := s.groupArtworkPicks(ctx, albumMbids(albums))
+	if err != nil {
+		return nil, err
+	}
 	for _, a := range albums {
 		rgAliases, _ := display.Aliases(ctx, s.db, "release_group", a.mbid)
 		avm := AlbumVM{
@@ -778,6 +821,14 @@ func (s *Server) artistVM(ctx context.Context, mbid string, user auth.User, t *T
 		}
 		if primary[a.mbid] {
 			avm.Relationship = "primary"
+		}
+		if sha := groupArt[a.mbid]; sha != "" {
+			avm.Artwork = artworkURL(sha, string(artwork.Medium))
+			avm.ArtworkSrcset = strings.Join([]string{
+				artworkURL(sha, string(artwork.Small)) + " 250w",
+				artworkURL(sha, string(artwork.Medium)) + " 500w",
+				artworkURL(sha, string(artwork.Large)) + " 1000w",
+			}, ", ")
 		}
 		if p.HistoryPolicy == "at_release" && a.date != "" {
 			if historical := display.NameAtRelease(aliases, a.date); historical != "" {
@@ -852,6 +903,26 @@ func (s *Server) artistVM(ctx context.Context, mbid string, user auth.User, t *T
 		vm.CreditTotal += c.Count
 	}
 	return vm, nil
+}
+
+// album is one release-group album row of the artist page.
+type album struct {
+	mbid, title, date string
+}
+
+// albumMbids collects the deduped release-group MBIDs of a page's
+// albums, in order.
+func albumMbids(albums []album) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, a := range albums {
+		if seen[a.mbid] {
+			continue
+		}
+		seen[a.mbid] = true
+		out = append(out, a.mbid)
+	}
+	return out
 }
 
 // formatLength renders milliseconds as m:ss; unknown lengths render

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,7 +58,7 @@ func firstStreamURL(t *testing.T, srv *httptest.Server, cookie *http.Cookie) str
 func setupTranscodeAPI(t *testing.T) (*httptest.Server, *sql.DB, *fakeAPIEncoder) {
 	t.Helper()
 	enc := &fakeAPIEncoder{}
-	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), Encoder: enc})
+	srv, conn, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), Encoder: enc})
 	return srv, conn, enc
 }
 
@@ -256,7 +257,7 @@ func TestTranscodeWithRealFFmpeg(t *testing.T) {
 	if err := (transcode.FFmpeg{Bin: "ffmpeg"}).Check(context.Background()); err != nil {
 		t.Skipf("ffmpeg unavailable: %v", err)
 	}
-	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), FFmpegPath: "ffmpeg"})
+	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork"), FFmpegPath: "ffmpeg"})
 	cookie := login(t, srv, "admin", "hunter2!")
 	url := firstStreamURL(t, srv, cookie)
 

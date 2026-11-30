@@ -17,11 +17,22 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.senan.xyz/taglib"
 
+	"ihy/internal/artwork"
 	"ihy/internal/db"
 	"ihy/internal/dbtest"
 	"ihy/internal/musicbrainz"
 	"ihy/internal/scanner"
 )
+
+// testStore builds an artwork store in a throwaway directory.
+func testStore(t *testing.T) *artwork.Store {
+	t.Helper()
+	st, err := artwork.NewStore(filepath.Join(t.TempDir(), "artwork"))
+	if err != nil {
+		t.Fatalf("artwork store: %v", err)
+	}
+	return st
+}
 
 func setup(t *testing.T) *sql.DB {
 	t.Helper()
@@ -39,7 +50,7 @@ func setup(t *testing.T) *sql.DB {
 	}
 	t.Cleanup(func() { conn.Close() })
 
-	res, err := scanner.Scan(context.Background(), conn, fixtureDir, taglib.ReadTags)
+	res, err := scanner.Scan(context.Background(), conn, fixtureDir, taglib.ReadTags, testStore(t), taglib.ReadImage)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}

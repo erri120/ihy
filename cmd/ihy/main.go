@@ -21,6 +21,7 @@ import (
 
 	"ihy/internal/api"
 	"ihy/internal/api/gen"
+	"ihy/internal/artwork"
 	"ihy/internal/auth"
 	"ihy/internal/config"
 	"ihy/internal/db"
@@ -126,7 +127,12 @@ func main() {
 		// startup never blocks.
 		log.Printf("library roots: %s", strings.Join(cfg.Libraries, ", "))
 		go func() {
-			scanner.RunAll(context.Background(), conn, cfg.Libraries, scanner.DefaultTagReader)
+			artStore, err := artwork.NewStore(cfg.ArtworkDir)
+			if err != nil {
+				log.Printf("artwork store: %v", err)
+				return
+			}
+			scanner.RunAll(context.Background(), conn, cfg.Libraries, scanner.DefaultTagReader, artStore, scanner.DefaultPictureReader)
 			interval := time.Duration(float64(time.Second) / cfg.MBRateLimit)
 			live := musicbrainz.NewLiveTransport(http.DefaultTransport, interval)
 			log.Printf("MusicBrainz: %s at %.1f req/s", cfg.MBBaseURL, cfg.MBRateLimit)
@@ -191,6 +197,7 @@ func main() {
 	// requires a session or API token.
 	server, err := api.NewServer(conn, api.Options{
 		FFmpegPath:        cfg.FFmpegPath,
+		ArtworkDir:        cfg.ArtworkDir,
 		TranscodeDir:      cfg.TranscodeDir,
 		TranscodeMaxBytes: cfg.TranscodeMaxBytes,
 		SpeculativeTTL:    cfg.TranscodeSpeculativeTTL,

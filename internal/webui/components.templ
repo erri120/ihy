@@ -131,6 +131,18 @@ templ Empty(t *T, title, body string) {
 	</div>
 }
 
+// AlbumCover renders the full-width square cover of an album card:
+// a responsive srcset over the derived ladder (small/medium/large as
+// 250w/500w/1000w), so the browser picks per DPR. An empty src renders
+// the designed gray placeholder.
+templ AlbumCover(src, srcset, alt string) {
+	if src == "" {
+		<div class="cover cover-empty" title={ alt }></div>
+	} else {
+		<img class="cover" src={ src } srcset={ srcset } sizes="(max-width: 600px) 130px, 150px" alt={ alt }/>
+	}
+}
+
 // AlbumCard is the browse-grid unit for albums: cover, title, optional
 // artist line (omitted where the page context names the artist), meta
 // line, a link that stretches over the tile, and the gold play circle
@@ -140,7 +152,7 @@ templ Empty(t *T, title, body string) {
 templ AlbumCard(t *T, vm AlbumVM, artist string) {
 	if vm.Mbid == "" {
 		<div class="album-card">
-			@Cover("", vm.Name, "")
+			@AlbumCover("", "", vm.Name)
 			<div class="ac-title">{ vm.Name }</div>
 			if artist != "" {
 				<div class="ac-artist">{ artist }</div>
@@ -149,7 +161,7 @@ templ AlbumCard(t *T, vm AlbumVM, artist string) {
 		</div>
 	} else {
 		<div class="album-card">
-			@Cover("", vm.Name, "")
+			@AlbumCover(vm.Artwork, vm.ArtworkSrcset, vm.Name)
 			<div class="ac-title">{ vm.Name }</div>
 			if artist != "" {
 				<div class="ac-artist">{ artist }</div>

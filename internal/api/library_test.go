@@ -19,6 +19,7 @@ import (
 	"go.senan.xyz/taglib"
 
 	"ihy/internal/api/gen"
+	"ihy/internal/artwork"
 	"ihy/internal/auth"
 	"ihy/internal/db"
 	"ihy/internal/dbtest"
@@ -32,7 +33,7 @@ import (
 
 func setupAPI(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir()})
+	srv, _, _ := setupAPIServer(t, Options{TranscodeDir: t.TempDir(), ArtworkDir: filepath.Join(t.TempDir(), "artwork")})
 	return srv
 }
 
@@ -59,7 +60,16 @@ func setupAPIServer(t *testing.T, opts Options) (*httptest.Server, *sql.DB, *job
 		t.Fatalf("bootstrap admin: created=%v err=%v", created, err)
 	}
 
-	if _, err := scanner.Scan(context.Background(), conn, fixtureDir, taglib.ReadTags); err != nil {
+	// One artwork store shared by the scan and the API server, so the
+	// /artwork endpoint serves what the scan derived.
+	if opts.ArtworkDir == "" {
+		opts.ArtworkDir = filepath.Join(t.TempDir(), "artwork")
+	}
+	artStore, err := artwork.NewStore(opts.ArtworkDir)
+	if err != nil {
+		t.Fatalf("artwork store: %v", err)
+	}
+	if _, err := scanner.Scan(context.Background(), conn, fixtureDir, taglib.ReadTags, artStore, taglib.ReadImage); err != nil {
 		t.Fatalf("scan: %v", err)
 	}
 	rt, err := musicbrainz.NewReplayTransport(filepath.Join("..", "musicbrainz", "testdata", "replays"))

@@ -57,6 +57,7 @@ type Result struct {
 	Conflicts  int
 	Tracks     int
 	Contests   int
+	Artwork    int // release_artwork picks rebuilt this pass
 	NotFound   int // stale or missing MBIDs, skipped
 	Transient  int // upstream blips after retries, skipped
 	Pruned     pruned
@@ -195,6 +196,11 @@ func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
 	if err := st.buildSearchVectors(ctx); err != nil {
 		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
 	}
+	// Album cover picks: file-grounded (folder art, embedded pictures);
+	// after the file links, before the prune (pruned releases cascade).
+	if err := st.buildReleaseArtwork(ctx); err != nil {
+		return st.res, fmt.Errorf("resolve failed after %s: %w", time.Since(st.started).Round(time.Second), err)
+	}
 	// The graph is file-backed: entities whose last file disappeared
 	// go away with it.
 	p, err := st.prune(ctx)
@@ -205,11 +211,11 @@ func (r *Resolver) Resolve(ctx context.Context) (Result, error) {
 	if r.PostResolve != nil {
 		r.PostResolve()
 	}
-	log.Printf("resolver: finished in %s: %d artists, %d release-groups, %d releases, %d recordings, %d works, %d credits, %d aliases, %d conflicts, %d stale MBIDs, %d transient; pruned %d releases, %d recordings, %d release-groups, %d works, %d artists",
+	log.Printf("resolver: finished in %s: %d artists, %d release-groups, %d releases, %d recordings, %d works, %d credits, %d aliases, %d conflicts, %d artwork picks, %d stale MBIDs, %d transient; pruned %d releases, %d recordings, %d release-groups, %d works, %d artists",
 		time.Since(st.started).Round(time.Second),
 		st.res.Artists, st.res.Groups, st.res.Releases, st.res.Recordings,
-		st.res.Works, st.res.Credits, st.res.Aliases, st.res.Conflicts, st.res.NotFound,
-		st.res.Transient,
+		st.res.Works, st.res.Credits, st.res.Aliases, st.res.Conflicts, st.res.Artwork,
+		st.res.NotFound, st.res.Transient,
 		p.Releases, p.Recordings, p.Groups, p.Works, p.Artists)
 	return st.res, nil
 }
