@@ -57,8 +57,14 @@ FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY api/ api/
 COPY cmd/ cmd/
 COPY internal/ internal/
+# Generated code is not committed (templ output, the oapi-codegen
+# server interface): generate before compiling. The golang stage has
+# no make; the tools ride in go.mod's tool list.
+RUN go tool templ generate \
+ && go tool oapi-codegen -config api/gen.yaml api/openapi.yaml
 # Build cache is a host cache mount, not an image layer, so rebuilds
 # skip unchanged packages.
 RUN --mount=type=cache,target=/root/.cache/go-build \
